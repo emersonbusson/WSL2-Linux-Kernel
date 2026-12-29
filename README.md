@@ -1,12 +1,10 @@
 # WSL2 Linux kernel
 
-[![WSL kernel](https://github.com/emersonbusson/WSL2-Linux-Kernel/actions/workflows/wsl-kernel.yml/badge.svg?branch=linux-msft-wsl-6.18.y)](https://github.com/emersonbusson/WSL2-Linux-Kernel/actions/workflows/wsl-kernel.yml)
-
 When a WSL2 session stalls under memory pressure, the guest can still have
 free memory distributed across small regions. This fork tests how Hyper-V
 channels and network requests behave when large contiguous allocations fail.
 
-The integration branch builds on [Microsoft's 6.18.68.2 source](https://github.com/microsoft/WSL2-Linux-Kernel/commit/973583ffa754d182305783311dfd0635c68f53a5).
+This branch builds on [Microsoft's 6.18.68.2 source](https://github.com/microsoft/WSL2-Linux-Kernel/commit/973583ffa754d182305783311dfd0635c68f53a5).
 Changes here are experimental. Each upstream submission has its own review
 and test history.
 
@@ -38,11 +36,29 @@ make O=out ARCH=x86_64 -j4 bzImage modules
 make -s O=out ARCH=x86_64 kernelrelease
 ```
 
-Keep the image and modules from the same build. The [CI workflow](.github/workflows/wsl-kernel.yml)
-compiles affected drivers with WSL configurations, checks the modular
-network driver and boots small KUnit kernels in QEMU. These tests exercise
-RNDIS request handling. Validation of live Hyper-V channels, confidential
-guests and PCI hardware requires separate environments.
+Keep the image and modules from the same build.
+
+### Driver checks
+
+To reproduce the [CI workflow](.github/workflows/wsl-kernel.yml) locally,
+install QEMU for x86 and Arm and the AArch64 cross compiler. On Ubuntu,
+the additional packages are `qemu-system-x86`, `qemu-system-arm` and
+`gcc-aarch64-linux-gnu`. Run the checks from the source root.
+
+```bash
+for arch in x86_64 arm64; do
+    JOBS=4 .github/scripts/check-drivers.sh "$arch" || exit 1
+    JOBS=4 .github/scripts/check-rndis.sh "$arch" || exit 1
+done
+```
+
+The first script compiles the affected WSL drivers, checks that the RNDIS
+suite links into modular `hv_netvsc` and verifies that disabling the driver
+also disables the suite. The second boots a small KUnit kernel in QEMU
+with 4 KiB pages on x86-64 and 64 KiB pages on arm64. It checks the request
+layout, allocation and release, and splits across Hyper-V and Linux page
+boundaries. Live Hyper-V channels, confidential guests and PCI hardware
+require separate validation.
 
 ## Review
 

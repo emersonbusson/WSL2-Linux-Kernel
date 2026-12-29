@@ -43,6 +43,9 @@ Limits and reporting
 Validation
 ==========
 
-Run ``make check`` for source-level regression checks. Build against the
-target kernel and inspect the module metadata. Device qualification requires
-separate hardware tests for data integrity, removal and recovery.
+Run ``.github/scripts/check-drivers.sh x86_64`` from the kernel source root
+to compile the driver with the WSL configuration. The standalone
+`RamShared Kernel <https://github.com/emersonbusson/ramshared-kernel>`_
+repository provides source-level checks via ``make check``. Device
+qualification requires separate hardware tests for data integrity, removal
+and recovery.
