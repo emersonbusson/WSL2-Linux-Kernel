@@ -23,20 +23,24 @@ export KBUILD_OUTPUT="$out"
 cp "$config" "$out/.config"
 make -s olddefconfig
 make -s kernelrelease
-for opt in HYPERV_NET=y HYPERV_VMBUS=y DXGKRNL=y BLK_DEV_UBLK=m ZRAM_WRITEBACK=y; do
+for opt in HYPERV_NET=y HYPERV_VMBUS=y DXGKRNL=y BLK_DEV_UBLK=m ZRAM_WRITEBACK=y NET_9P=y NET_9P_FD=y NET_9P_VIRTIO=y 9P_FS=y; do
   grep -Fx "CONFIG_$opt" "$out/.config"
 done
-targets=(drivers/hv/ drivers/net/hyperv/ drivers/block/ublk_drv.o drivers/block/zram/)
-objects=(hv/channel hv/ring_buffer hv/vmbus_drv hv/dxgkrnl/dxgvmbus
-         net/hyperv/netvsc net/hyperv/netvsc_drv net/hyperv/rndis_filter
-         block/ublk_drv block/zram/zram_drv)
+targets=(net/9p/ fs/9p/ drivers/hv/ drivers/net/hyperv/ drivers/block/ublk_drv.o drivers/block/zram/)
+objects=(net/9p/client net/9p/trans_fd net/9p/trans_virtio fs/9p/vfs_dir
+         drivers/hv/channel drivers/hv/ring_buffer drivers/hv/vmbus_drv drivers/hv/dxgkrnl/dxgvmbus
+         drivers/net/hyperv/netvsc drivers/net/hyperv/netvsc_drv drivers/net/hyperv/rndis_filter
+         drivers/block/ublk_drv drivers/block/zram/zram_drv)
 if [[ "$ARCH" == x86_64 ]]; then
   grep -Fx CONFIG_BLK_DEV_RAMSHARED=m "$out/.config"
   targets+=(drivers/block/ramshared/ drivers/uio/uio_hv_generic.o)
-  objects+=(block/ramshared/ramshared uio/uio_hv_generic)
+  objects+=(drivers/block/ramshared/ramshared drivers/uio/uio_hv_generic)
+else
+  targets+=(arch/arm64/hyperv/mshyperv.o)
+  objects+=(arch/arm64/hyperv/mshyperv)
 fi
 make -j"$jobs" W=1 "${targets[@]}"
-for obj in "${objects[@]}"; do test -s "$out/drivers/$obj.o"; done
+for obj in "${objects[@]}"; do test -s "$out/$obj.o"; done
 
 # Build the suite inside the modular driver.
 scripts/config --file "$out/.config" -e KUNIT -m HYPERV_NET -e HYPERV_NET_KUNIT_TEST

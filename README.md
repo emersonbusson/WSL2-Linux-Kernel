@@ -14,8 +14,14 @@ and test history.
 | --- | --- |
 | VMBus | [Ring allocation and buffer ownership](drivers/hv/channel.c) · [WSL session startup](https://github.com/microsoft/WSL/issues/40795) · [Linux patch series](https://lists.openwall.net/linux-kernel/2026/11/24/3152) |
 | NetVSC | [RNDIS requests](drivers/net/hyperv/rndis_filter.c) · [KUnit tests](drivers/net/hyperv/rndis_request_test.c) |
+| File sharing | [9P message allocation](net/9p/client.c) · [Upstream change by Pierre Barre](https://github.com/torvalds/linux/commit/e21d451a82f39e91b7635c4fc3ff5ac082873ec3) |
 | Memory and storage | [x86-64](arch/x86/configs/config-wsl) and [arm64](arch/arm64/configs/config-wsl-arm64) · [ublk and zram writeback](https://github.com/microsoft/WSL/issues/41054) |
 | RamShared | [PCI storage requirements](Documentation/block/ramshared.rst) · [Standalone source v1.0.0](https://github.com/emersonbusson/ramshared-kernel/releases/tag/v1.0.0) |
+
+The 9P backport lets file descriptor transports use virtually contiguous
+message buffers when physical memory is fragmented. Transports that need
+contiguous buffers retain their original allocation path. This change does
+not control how much memory a build consumes.
 
 The x86-64 configuration builds RamShared as an optional module. It requires
 a PCI aperture reserved for storage. Keep it unloaded on display adapters
