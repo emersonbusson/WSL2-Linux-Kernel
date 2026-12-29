@@ -81,6 +81,16 @@ jobs:
           make -j"$(nproc)" W=1 drivers/net/hyperv/
           "${CROSS_COMPILE}nm" out/drivers/net/hyperv/hv_netvsc.o | grep -w rndis_request_suite
 
+      - name: Verify that the tests require the driver
+        run: |
+          set -euo pipefail
+          scripts/config --file out/.config -d HYPERV_NET -e HYPERV_NET_KUNIT_TEST
+          make -s olddefconfig
+          if grep -Eq '^CONFIG_HYPERV_NET(_KUNIT_TEST)?=' out/.config; then
+            echo 'RNDIS tests or driver enabled in the negative control' >&2
+            exit 1
+          fi
+
   kunit:
     name: KUnit / ${{ matrix.arch }} / ${{ matrix.pages }}
     runs-on: ubuntu-24.04
