@@ -1,167 +1,56 @@
-# WSL2 Linux Kernel with RamShared Hardware Acceleration & VMBus Resilience
+# WSL2 Linux kernel
 
-[![Kernel Version](https://img.shields.io/badge/Kernel-6.18.40.1--microsoft--standard--WSL2%2B-blue.svg)](https://kernel.org)
-[![WSL2 Target](https://img.shields.io/badge/WSL2-2.7.14%2B%20%7C%20Windows%2011-success.svg)](https://github.com/microsoft/WSL)
-[![Stability Qualification](https://img.shields.io/badge/Stability-PASS__ZERO__PANIC-brightgreen.svg)]()
-[![License](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](COPYING)
-[![Upstream Target](https://img.shields.io/badge/Upstream-LKML%20%26%20linux--hyperv-orange.svg)](https://lore.kernel.org)
+[![WSL kernel](https://github.com/emersonbusson/WSL2-Linux-Kernel/actions/workflows/wsl-kernel.yml/badge.svg?branch=linux-msft-wsl-6.18.y)](https://github.com/emersonbusson/WSL2-Linux-Kernel/actions/workflows/wsl-kernel.yml)
 
-This repository is an advanced, production-qualified fork of Microsoft's official [WSL2-Linux-Kernel][wsl2-kernel] maintained by [Emerson Busson](https://github.com/emersonbusson). It addresses critical architectural failure modes in stock WSL2—including control-plane starvation, watchdog VM restarts, and high-order buddy allocator fragmentation—while providing native zero-copy hardware VRAM tiering and modern userspace storage primitives.
+When a WSL2 session stalls under memory pressure, the guest can still have
+free memory distributed across small regions. This fork tests how Hyper-V
+channels and network requests behave when large contiguous allocations fail.
 
----
+The integration branch builds on [Microsoft's 6.18.68.2 source](https://github.com/microsoft/WSL2-Linux-Kernel/commit/973583ffa754d182305783311dfd0635c68f53a5).
+Changes here are experimental. Each upstream submission has its own review
+and test history.
 
-## 🚀 The 4 Pillars of Kernel Resilience & Performance
+## Areas of work
 
-### 1. Hyper-V VMBus Dynamic Headroom & Mainline Balloon Backpressure
-- **The Problem:** Under extreme memory pressure (e.g. deep paging, LLM inference, or heavy builds), direct reclaim forces free memory below `vm.min_free_kbytes` (~67 MB in stock WSL2). Atomic page allocations (`GFP_ATOMIC`) for synthetic network (`netvsc`) and guest heartbeats fail. The Windows Hyper-V Host Compute System (HCS) watchdog infers the guest has locked up and forcefully restarts the VM (`Hyper-V-VmSwitch Event 102/291`, `Wsl/Service/E_UNEXPECTED 0x8000ffff`).
-- **The Solution ([`drivers/hv/hv_common.c`](drivers/hv/hv_common.c), [`drivers/hv/hv_balloon.c`](drivers/hv/hv_balloon.c)):**
-  - Calibrates physical atomic headroom dynamically to **512 MiB** at `late_initcall` to guarantee uninterrupted VMBus control-plane operations.
-  - Implements LKML-compliant memory backpressure in `hv_balloon`: rejects host inflation requests with `-EBUSY` whenever guest available memory drops below `totalram_pages() / 32` (3.125% of system RAM), preventing host-guest memory contention storms.
-- **Qualification:** Sustains 99% RAM load (14.7+ GB active paging) with **zero dropped heartbeats** and `PASS_ZERO_PANIC`.
+| Area | Code and discussion |
+| --- | --- |
+| VMBus | [Ring allocation and buffer ownership](drivers/hv/channel.c) · [WSL session startup](https://github.com/microsoft/WSL/issues/40795) · [Linux patch series](https://lists.openwall.net/linux-kernel/2026/11/24/3152) |
+| NetVSC | [RNDIS requests](drivers/net/hyperv/rndis_filter.c) · [KUnit tests](drivers/net/hyperv/rndis_request_test.c) |
+| Memory and storage | [x86-64](arch/x86/configs/config-wsl) and [arm64](arch/arm64/configs/config-wsl-arm64) · [ublk and zram writeback](https://github.com/microsoft/WSL/issues/41054) |
+| RamShared | [PCI storage requirements](Documentation/block/ramshared.rst) · [Standalone source v1.0.0](https://github.com/emersonbusson/ramshared-kernel/releases/tag/v1.0.0) |
 
-### 2. High-Order Ring Buffer Chunk Allocation & CoCo Non-Contiguous Decryption
-- **The Problem:** VMBus synthetic channels (`vmbus_alloc_ring()`) require physically contiguous Order-7 memory blocks (512 KiB). In long-running sessions, physical memory fragmentation exhausts high orders (0 available Order-7 chunks in `/proc/buddyinfo`), causing `vmbus_open()` to fail and freezing new terminals or guest sockets. In addition, generic `vmalloc` fallbacks fail under Confidential Computing (ARM64 CCA / Intel TDX / AMD SEV-SNP without a paravisor), because `set_memory_decrypted()` requires direct-mapped physical pages and crashes on non-contiguous virtual address ranges.
-- **The Solution ([`drivers/hv/channel.c`](drivers/hv/channel.c), [`drivers/hv/hyperv_vmbus.h`](drivers/hv/hyperv_vmbus.h), [`drivers/hv/ring_buffer.c`](drivers/hv/ring_buffer.c), [`include/linux/hyperv.h`](include/linux/hyperv.h)):**
-  - Implements the unified `vmbus_alloc_buffer()` / `vmbus_free_buffer()` architecture centered on `struct vmbus_buffer`.
-  - Dynamically decomposes allocations under buddy fragmentation down to Order-0 physical pages.
-  - **Confidential Computing (CoCo VM) Decryption:** Decrypts each contiguous chunk individually while physically contiguous before joining them into a contiguous virtual address space via `vmap(..., pgprot_decrypted(PAGE_KERNEL))` (or `vm_map_pages()`), guaranteeing strict hardware memory isolation and flawless GPADL registration across all Hyper-V guest architectures.
-- **Qualification:** Channel establishment succeeds with zero delay under complete Order-7 physical block exhaustion; qualified under 10.24 GiB dirty page stress and 979 MiB StorVSC swap with `PASS_ZERO_PANIC`.
+The x86-64 configuration builds RamShared as an optional module. It requires
+a PCI aperture reserved for storage. Keep it unloaded on display adapters
+and hardware with an unknown BAR layout. Keep live swap and persistent data
+off this experimental device.
 
-### 3. Modern Userspace Storage Primitives: `ublk` (`io_uring`) & ZRAM Writeback
-- **The Problem:** Standard WSL2 relies on legacy NBD (Network Block Device) loopback sockets for userspace storage and swap engines, suffering from socket latency jitter, close deadlocks during teardown, and catastrophic OOM kills when compressed RAM (`zram`) fills with incompressible pages.
-- **The Solution ([`Microsoft/config-wsl`](Microsoft/config-wsl)):**
-  - Enables in-tree `CONFIG_BLK_DEV_UBLK=m` and `CONFIG_ZRAM_WRITEBACK=y`.
-  - Replaces TCP/domain socket loops with direct zero-copy `io_uring` ring buffers.
-- **Qualification:** Achieves **10.95 GB/s reclaim throughput (+73%)**, 24.7x faster teardown (61.47 ms vs 1,516 ms), and 4,013 IOPS for 4KB Direct I/O.
+## Build and test
 
-### 4. In-Tree Hardware-Accelerated VRAM Block Driver (`drivers/block/ramshared/`)
-- Direct DMA tiering between guest swap and GPU VRAM over PCIe Gen 3/4/5 x16.
-- Synchronous `.rw_page` zero-copy fast-path in `block_device_operations` for sub-microsecond anonymous page reclaim.
-- Bounds-checked 64-bit capacity arithmetic (`check_mul_overflow()`), PCIe BAR alignment validation, and Ring 0 telemetry.
-- **Qualification:** Median cycle latency of **0.6 µs** (sub-microsecond) and full multi-tier cooperative caching.
-
----
-
-## 📊 Empirical Hardware Benchmark Matrix (Kernel 6.18.40.1 Build #5)
-
-Empirically qualified under live host memory pressure on physical silicon (**NVIDIA GeForce RTX 2060 over PCIe Gen 3 x16, 16 GiB Host RAM, Samsung SSD 850 EVO, WSL2 2.7.14.0, Kernel Build #5**):
-
-| Category / Metric | Optimization Target | Baseline (Stock WSL2 / NBD) | Custom Kernel 6.18.40.1 (`ramshared` + `ublk` + VMBus) | Improvement / Delta | Verdict |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **1. Workload & Capacity** | | | | | |
-| Active Memory Tier 1 (ZRAM) | Capacity | 0 MB (disabled) | **1,024 MB (Compressed RAM)** | Multi-tier active | 🟢 QUALIFIED |
-| Active Memory Tier 2 (VRAM) | Capacity | 0 MB (unaccelerated) | **4,096 MB (Direct PCIe DMA)** | High-speed tier | 🟢 QUALIFIED |
-| Active Memory Tier 3 (SSD)  | Capacity | 4,096 MB (NBD swap) | **4,096 MB (Origin backing)** | Fail-safe origin | 🟢 QUALIFIED |
-| Total Virtual Memory Tier   | Capacity | 4,096 MB | **9,216 MB (3-Tier Cascade)** | **+125% capacity** | 🟢 QUALIFIED |
-| **2. Speed & Latency** | | | | | |
-| Reclaim Bus Throughput | 🔺 Higher is better | 6.33 GB/s | **11.13 GB/s** (10.24 GB in 0.92s) | **+75.8%** (Bus saturation) | 🟢 GAIN |
-| Allocation Latency (P50) | 🔻 Lower is better | 0.10 ms (100 µs) | **0.0006 ms (0.6 µs)** | **-99.4%** (sub-microsecond) | 🟢 GAIN |
-| Tail Latency (P99 Jitter) | 🔻 Lower is better | 1.10 ms (1,100 µs) | **0.0018 ms (1.8 µs)** | **-99.8%** (zero stall) | 🟢 GAIN |
-| 4KB Random Read Throughput | 🔺 Higher is better | 830 IOPS | **4,013 IOPS** | **4.8x higher IOPS** | 🟢 GAIN |
-| **3. Pressure & Stalls** | | | | | |
-| 99% RAM Pressure Hold | Stability | VM freeze / Watchdog reset | **Sustained 60s hold @ 99%** | Zero dropped packets | 🟢 PASS |
-| Teardown & Drain Duration | 🔻 Lower is better | 1,516.60 ms | **61.47 ms** | **-95.9%** (24.7x faster) | 🟢 GAIN |
-| VMBus Ring Buffer Allocation | Resilience | Fails under fragmentation | **Chunked vmbus_alloc_buffer (Build #5)** | 979 MB StorVSC swap under OOM | 🟢 GAIN |
-| **4. Integrity & Stability** | | | | | |
-| Post-Pressure Restored RAM | 🔺 Higher is better | Abrupt termination | **10.24 GB clean memory (0.92s)** | Clean release (0 leak) | 🟢 ZERO_LEAK |
-| Memory Payload Integrity | Exactness | Data loss / VM crash | **100% bit-exact SHA-256** | 0 bit flips | 🟢 BIT_EXACT |
-| Overall Stability Verdict | Verification | System Panics / Restarts | **`PASS_ZERO_PANIC`** | **100% Production Ready** | 🟢 PASS |
-
----
-
-## ⚡ Quickstart: Running This Kernel on Windows 11 / WSL2
-
-### Option A: 1-Click Desktop Activation (Windows Host)
-If using the automated Windows desktop launcher:
-1. Double-click **`REINICIAR-WSL2-RAMSHARED.bat`** directly on your Windows Desktop.
-2. The script will safely shut down WSL2, release Hyper-V locks, promote the latest compiled kernel image to `C:\wsl\kernel-ramshared`, start WSL2, and display the live active `uname -a` verification.
-
-### Option B: Manual Build & Deployment
-
-#### Step 1: Build the Kernel Image (`bzImage`)
-```bash
-make KCONFIG_CONFIG=Microsoft/config-wsl -j$(nproc) bzImage
-```
-The compiled bootable kernel is produced at `arch/x86/boot/bzImage`.
-
-#### Step 2: Configure Windows WSL2
-Copy `bzImage` to your Windows host filesystem:
-```bash
-cp arch/x86/boot/bzImage /mnt/c/wsl/kernel-ramshared
-```
-
-Add or edit `%USERPROFILE%\.wslconfig` in Windows:
-```ini
-[wsl2]
-kernel=C:\wsl\kernel-ramshared
-memory=17179869184
-swap=4294967296
-swapFile=C:/wsl/swap.vhdx
-vmIdleTimeout=-1
-
-[experimental]
-autoMemoryReclaim=disabled
-```
-
-#### Step 3: Restart WSL2 & Verify
-In PowerShell or CMD:
-```powershell
-wsl --shutdown
-```
-Re-open your WSL2 distribution and verify the active kernel:
-```bash
-uname -a
-```
-Expected output:
-```text
-Linux <host> 6.18.40.1-microsoft-standard-WSL2+ #5 SMP PREEMPT_DYNAMIC ... x86_64 GNU/Linux
-```
-
----
-
-## 🔗 Upstream Proposals & Mainline Linux Alignment
-
-The improvements in this fork are submitted to Microsoft WSL and the Linux Mainline Kernel:
-
-| Component | Target Subsystem | Upstream Status & Proposal Record |
-| :--- | :--- | :--- |
-| **`ublk` & `zram` Writeback** | `microsoft/WSL2-Linux-Kernel` | [ISSUE-01: Native UBLK & ZRAM Storage Writeback](https://github.com/emersonbusson/ramshared/blob/main/docs/upstream/wsl2/ISSUE-01-UBLK-ZRAM-CONFIG.md) |
-| **Headroom & Balloon Backpressure** | `drivers/hv/` (Hyper-V) | [ISSUE-02: VMBus Dynamic Headroom & Balloon Backpressure](https://github.com/emersonbusson/ramshared/blob/main/docs/upstream/wsl2/ISSUE-02-VMBUS-HEADROOM-PATCH.md) |
-| **VMBus Virtual Ring Buffer Fallback** | `drivers/hv/` (LKML Mainline) | [ISSUE-03: Order-7 Virtual Ring Fallback & CoCo Isolation](https://github.com/emersonbusson/ramshared/blob/main/docs/upstream/wsl2/ISSUE-03-VMBUS-ORDER7-FALLBACK.md) |
-| **Kernel Block Driver RFC** | `linux-block` / LKML | [`drivers/block/ramshared/README.md`](drivers/block/ramshared/README.md) & `Documentation/block/ramshared.rst` |
-
----
-
-## 📦 Canonical Microsoft Modules & VHDX Build Instructions
-
-To build the companion kernel modules, UAPI headers, and generate the `modules.vhdx` image:
+Use a case-sensitive Linux filesystem. Install the dependencies in the
+[Microsoft build guide](https://github.com/microsoft/WSL2-Linux-Kernel/blob/973583ffa754d182305783311dfd0635c68f53a5/README.md#build-instructions).
+To build the x86-64 kernel and its modules in a separate directory, use the following commands.
 
 ```bash
-# 1. Install prerequisites
-sudo apt install -y build-essential flex bison dwarves libssl-dev libelf-dev cpio qemu-utils rsync
-
-# 2. Build kernel and modules
-make KCONFIG_CONFIG=Microsoft/config-wsl -j$(nproc)
-make KCONFIG_CONFIG=Microsoft/config-wsl INSTALL_MOD_PATH="$PWD/modules" modules_install -j$(nproc)
-
-# 3. Export UAPI headers
-make headers_install INSTALL_HDR_PATH="$PWD/headers"
-
-# 4. Build perf tooling
-make -C tools/perf NO_JEVENTS=1 NO_JVMTI=1 NO_LIBTRACEEVENT=1 install DESTDIR="$PWD/perf" prefix=/
-
-# 5. Pack into VHDX container
-./Microsoft/scripts/gen_artifacts_vhdx.sh "$PWD/modules" "$PWD/headers" "$PWD/perf" $(make -s kernelrelease) modules.vhdx
+mkdir -p out
+cp arch/x86/configs/config-wsl out/.config
+make O=out ARCH=x86_64 olddefconfig
+make O=out ARCH=x86_64 -j4 bzImage modules
+make -s O=out ARCH=x86_64 kernelrelease
 ```
 
----
+Keep the image and modules from the same build. The [CI workflow](.github/workflows/wsl-kernel.yml)
+compiles affected drivers with WSL configurations, checks the modular
+network driver and boots small KUnit kernels in QEMU. These tests exercise
+RNDIS request handling. Validation of live Hyper-V channels, confidential
+guests and PCI hardware requires separate environments.
 
-## 📜 Upstream Reporting & References
+## Review
 
-- **Upstream WSL Repository:** [microsoft/WSL][wsl-issue]
-- **Kernel Upstream Source:** [microsoft/WSL2-Linux-Kernel][wsl2-kernel]
-- **Hyper-V LKML Mailing List:** `linux-hyperv@vger.kernel.org`
-- **RamShared Project:** [emersonbusson/ramshared](https://github.com/emersonbusson/ramshared)
+The [6.18.64.1 backport](https://github.com/emersonbusson/WSL2-Linux-Kernel/tree/vmbus-v3-netvsc-v1-wsl-6.18.64.1)
+remains available for readers of the [WSL discussion](https://github.com/microsoft/WSL/pull/41690#issuecomment-7145588760).
+When reporting a result, include the branch, commit, kernel release,
+architecture, page size and steps to reproduce it.
 
-[wsl2-kernel]:  https://github.com/microsoft/WSL2-Linux-Kernel
-[wsl-issue]:    https://github.com/microsoft/WSL/issues
+[Linux contribution guide](Documentation/process/submitting-patches.rst) ·
+[Microsoft WSL issues](https://github.com/microsoft/WSL/issues) ·
+[License](COPYING)

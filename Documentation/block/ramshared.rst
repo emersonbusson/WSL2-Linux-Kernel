@@ -1,60 +1,48 @@
-.. SPDX-License-Identifier: GPL-2.0
+.. SPDX-License-Identifier: GPL-2.0-only
 
-==================================================
-RamShared Hardware-Accelerated VRAM Block Driver
-==================================================
+..
+   Author: Emerson Busson
+   Email: emersonbusson@gmail.com
+   GitHub: https://github.com/emersonbusson
+   LinkedIn: https://www.linkedin.com/in/emersonbusson
+   Source: https://github.com/emersonbusson/ramshared-kernel
+   File: Documentation/block/ramshared.rst
 
-Overview
-========
+========================
+RamShared PCI block I/O
+========================
 
-RamShared is an in-tree Linux block driver (``drivers/block/ramshared``)
-designed for ultra-low latency, non-rotational swap and paging memory tiers.
-It maps discrete GPU video memory (VRAM) apertures directly over PCIe DMA,
-providing a hardware-accelerated block device with zero-allocation
-synchronous ``.rw_page`` execution.
+This experimental Linux driver exposes a dedicated PCI BAR0 storage aperture
+as a volatile block device. Queue handling uses blk-mq. The CPU copies data
+with ``memcpy_toio()`` and ``memcpy_fromio()`` through a write-combining map.
 
-Key Architectural Highlights
-============================
+Device selection
+================
 
-1. **blk-mq Multi-Queue Architecture**:
-   Employs atomic ``gendisk`` allocation and multi-queue dispatch through
-   the Linux blk-mq framework, providing high concurrency without queue locks.
+The probe requires an explicit match between ``storage_aperture`` and the PCI
+slot name. With no selection the probe refuses the device. The operator
+must first establish that the entire region belongs to the storage function.
+Selecting a slot cannot verify ownership or turn a register BAR into storage.
 
-2. **Synchronous .rw_page Fast-Path**:
-   Implements direct ``.rw_page`` execution in ``block_device_operations``,
-   allowing the kernel page reclaim subsystem to flush and restore anonymous
-   pages directly to/from GPU VRAM with zero intermediate buffer allocations.
+Never detach a graphics driver or repurpose an active adapter for this
+experiment. Treat any reset as potential data loss. Keep persistent data
+and live swap off this device. The driver has no qualified GPU list.
 
-3. **PCIe AER & Error Handling**:
-   Implements standard ``pci_error_handlers`` and linear unwinding with
-   ``pci_clear_master()`` to safely contain PCIe bus events and link resets.
-
-4. **Checked Arithmetic & Security Guardrails**:
-   - Bounds-checks all sector offsets and bio lengths against physical BAR0 apertures.
-   - Utilizes ``check_shl_overflow()`` and ``check_mul_overflow()`` to guard against 64-bit integer overflow.
-   - Enforces sector alignment on all bio and request payloads.
-   - Validates PCIe BAR0 ``PAGE_SIZE`` alignment.
-   - Clamps module parameters within safe limits (``queue_depth`` in [16..1024]).
-
-Kernel Configuration
+Limits and reporting
 ====================
 
-To enable the RamShared driver in WSL2:
+* ``capacity_mb`` defaults to 1024 MiB. The complete range must fit the BAR
+  and the mapping width. The start address must be page-aligned.
+* ``queue_depth`` defaults to 256 and is clamped to 16 through 1024.
+* ``RAMSHARED_IOC_GET_INFO`` reports capacity and queue depth. A valid
+  ``RAMSHARED_IOC_SET_PARAM`` request returns ``EOPNOTSUPP``.
+* Disk attributes include ``capacity_bytes``, ``read_bytes``, ``write_bytes``
+  and ``dma_transfers_total``. The last name is historical. It counts
+  operations and cannot establish bus-master DMA throughput.
 
-.. code-block:: none
+Validation
+==========
 
-    CONFIG_BLK_DEV_RAMSHARED=m
-
-Module Parameters
-=================
-
-- ``queue_depth``: Maximum request queue depth per hardware queue (default: 128, range: 16..1024).
-- ``max_sectors``: Maximum number of sectors per I/O request (default: 256).
-
-Testing & Validation
-====================
-
-The driver passes strict upstream Linux kernel quality gates:
-- ``checkpatch.pl --strict``: 0 errors, 0 warnings.
-- Sparse semantic analysis: Clean pass with ``__iomem`` validation.
-- WSL2 live-host stress qualification: 10.17 GB/s reclaim throughput, 0.0006 ms (0.6 µs) P50 latency, 61.47 ms VRAM discharge, and PASS_ZERO_PANIC stability under kernel 6.18.40.1+.
+Run ``make check`` for source-level regression checks. Build against the
+target kernel and inspect the module metadata. Device qualification requires
+separate hardware tests for data integrity, removal and recovery.

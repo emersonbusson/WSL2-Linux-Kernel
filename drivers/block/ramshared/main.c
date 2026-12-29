@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * RamShared - Hardware-Accelerated VRAM Block Driver
+ * Author: Emerson Busson
+ * Email: emersonbusson@gmail.com
+ * GitHub: https://github.com/emersonbusson
+ * LinkedIn: https://www.linkedin.com/in/emersonbusson
+ * Source: https://github.com/emersonbusson/ramshared-kernel
+ * File: drivers/block/ramshared/main.c
+ */
+/*
+ * RamShared - Experimental PCI aperture block driver
  *
  * Copyright (C) 2026 Emerson Busson
  */
@@ -12,23 +20,39 @@
 #include <linux/dma-mapping.h>
 #include "ramshared.h"
 
-MODULE_AUTHOR("Emerson Busson");
-MODULE_DESCRIPTION("Hardware-Accelerated VRAM Block Driver");
+MODULE_AUTHOR("Emerson Busson <emersonbusson@gmail.com>");
+MODULE_DESCRIPTION("Experimental PCI aperture block driver");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(RAMSHARED_DRIVER_VERSION);
 
 static unsigned long capacity_mb = 1024;
 module_param(capacity_mb, ulong, 0444);
-MODULE_PARM_DESC(capacity_mb, "Initial VRAM block device capacity in MiB (default: 1024)");
+MODULE_PARM_DESC(capacity_mb, "Initial storage capacity in MiB (default: 1024)");
 
 static unsigned int queue_depth = RAMSHARED_DEFAULT_QUEUE_DEPTH;
 module_param(queue_depth, uint, 0444);
 MODULE_PARM_DESC(queue_depth, "Hardware queue depth (default: 256)");
 
+/*
+ * PCI class and BAR length establish range, never meaning or
+ * ownership. The driver binds only the exact device whose BAR0 the platform
+ * integrator has attested as a dedicated storage aperture. Without that
+ * attestation the probe refuses: treating an arbitrary display or
+ * accelerator BAR0 as storage can corrupt device state or another owner's
+ * contents. This is an explicit per-device contract, not a supported-device
+ * list; the surface stays unqualified until a real resource contract exists.
+ */
+static char *storage_aperture;
+module_param(storage_aperture, charp, 0444);
+MODULE_PARM_DESC(storage_aperture,
+		 "PCI slot name (e.g. 0000:01:00.0) whose BAR0 is an attested dedicated storage aperture");
+
 static int ramshared_pci_probe(struct pci_dev *pdev,
 			       const struct pci_device_id *id)
 {
 	struct ramshared_device *rs_dev;
+	resource_size_t bar_len;
+	u64 capacity_bytes;
 	int ret;
 
 	if (!pdev || !id)
@@ -37,9 +61,39 @@ static int ramshared_pci_probe(struct pci_dev *pdev,
 	dev_info(&pdev->dev, "probing RamShared hardware (capacity=%lu MiB)\n",
 		 capacity_mb);
 
+	if (!storage_aperture || !storage_aperture[0]) {
+		dev_err(&pdev->dev,
+			"refusing %s: no attested dedicated storage aperture\n",
+			pci_name(pdev));
+		return -ENODEV;
+	}
+
+	if (strcmp(pci_name(pdev), storage_aperture) != 0) {
+		dev_err(&pdev->dev,
+			"refusing %s: not the attested storage aperture '%s'\n",
+			pci_name(pdev), storage_aperture);
+		return -ENODEV;
+	}
+
 	if (capacity_mb == 0 || capacity_mb > (1UL << 20)) {
 		dev_err(&pdev->dev, "invalid capacity_mb parameter: %lu\n",
 			capacity_mb);
+		return -ERANGE;
+	}
+
+	if (check_mul_overflow((u64)capacity_mb, 1024ULL * 1024ULL,
+			       &capacity_bytes)) {
+		dev_err(&pdev->dev, "capacity_bytes integer overflow\n");
+		return -EOVERFLOW;
+	}
+
+	bar_len = pci_resource_len(pdev, 0);
+
+	if (bar_len == 0 || (u64)bar_len < capacity_bytes) {
+		dev_err(&pdev->dev,
+			"BAR0 is smaller than requested capacity (%llu < %llu)\n",
+			(unsigned long long)bar_len,
+			(unsigned long long)capacity_bytes);
 		return -ERANGE;
 	}
 
@@ -58,10 +112,9 @@ static int ramshared_pci_probe(struct pci_dev *pdev,
 		return -ENOMEM;
 
 	rs_dev->dev = &pdev->dev;
-	if (check_mul_overflow((u64)capacity_mb, 1024ULL * 1024ULL, &rs_dev->capacity_bytes)) {
-		dev_err(&pdev->dev, "capacity_bytes integer overflow\n");
-		return -EOVERFLOW;
-	}
+	rs_dev->capacity_bytes = capacity_bytes;
+	rs_dev->state = RAMSHARED_DEV_LIVE;
+	rs_dev->bar0_len = bar_len;
 	mutex_init(&rs_dev->lock);
 	atomic64_set(&rs_dev->dma_transfers_total, 0);
 	atomic64_set(&rs_dev->read_bytes, 0);
@@ -69,8 +122,9 @@ static int ramshared_pci_probe(struct pci_dev *pdev,
 
 	ret = pci_enable_device_mem(pdev);
 	if (ret) {
-		dev_err(&pdev->dev, "failed to enable PCIe memory device\n");
-		return -ENODEV;
+		dev_err(&pdev->dev, "failed to enable PCIe memory device: %d\n",
+			ret);
+		return ret;
 	}
 
 	pci_set_master(pdev);
@@ -144,26 +198,109 @@ static void ramshared_pci_remove(struct pci_dev *pdev)
 	dev_info(&pdev->dev, "RamShared device removed successfully\n");
 }
 
-/* PCIe AER & Link Drop Error Handlers */
+/*
+ * PCIe AER & Link Drop Error Handlers.
+ *
+ * A reset may invalidate the aperture or its contents while the
+ * block surface would otherwise resume as healthy. New requests are gated
+ * before the channel is classified, ownership of the mapping is retained,
+ * and the backing store is restored only after explicit resource and origin
+ * proof. Irreversible loss is reported as a stable I/O failure, never as a
+ * recovery.
+ */
 static pci_ers_result_t ramshared_pci_error_detected(struct pci_dev *pdev,
 						     pci_channel_state_t state)
 {
+	struct ramshared_device *rs_dev;
+
 	dev_err(&pdev->dev, "PCIe error detected (state=%d)\n", state);
+
+	rs_dev = pci_get_drvdata(pdev);
+	if (!rs_dev)
+		return PCI_ERS_RESULT_DISCONNECT;
+
+	if (rs_dev->state == RAMSHARED_DEV_LIVE)
+		rs_dev->state = RAMSHARED_DEV_IO_FROZEN;
+
+	/*
+	 * Gate new requests before the channel is classified. The aperture
+	 * contents are already unprovable; the block surface must not keep
+	 * serving them as intact.
+	 */
+	if (rs_dev->disk && rs_dev->disk->queue)
+		blk_mq_stop_hw_queues(rs_dev->disk->queue);
+
+	if (state == pci_channel_io_perm_failure) {
+		rs_dev->state = RAMSHARED_DEV_UNAVAILABLE;
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
+
 	if (state == pci_channel_io_frozen)
 		return PCI_ERS_RESULT_NEED_RESET;
+
 	return PCI_ERS_RESULT_CAN_RECOVER;
 }
 
 static pci_ers_result_t ramshared_pci_slot_reset(struct pci_dev *pdev)
 {
+	struct ramshared_device *rs_dev;
+	resource_size_t bar_start, bar_len;
+
 	dev_info(&pdev->dev, "PCIe slot reset recovery initiated\n");
+
+	rs_dev = pci_get_drvdata(pdev);
+	if (!rs_dev)
+		return PCI_ERS_RESULT_DISCONNECT;
+
 	pci_restore_state(pdev);
-	return PCI_ERS_RESULT_RECOVERED;
+
+	/*
+	 * Resource proof: the aperture must be the same one this device was
+	 * bound to. A changed, missing, or shortened BAR is not a recovery.
+	 */
+	bar_start = pci_resource_start(pdev, 0);
+	bar_len = pci_resource_len(pdev, 0);
+	if (!bar_start || bar_len != rs_dev->bar0_len ||
+	    (u64)bar_len < rs_dev->capacity_bytes) {
+		dev_err(&pdev->dev,
+			"BAR0 failed revalidation after reset (start=%pa len=%llu expected=%llu cap=%llu)\n",
+			&bar_start, (unsigned long long)bar_len,
+			(unsigned long long)rs_dev->bar0_len,
+			(unsigned long long)rs_dev->capacity_bytes);
+		rs_dev->state = RAMSHARED_DEV_UNAVAILABLE;
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
+
+	/*
+	 * Origin proof: this driver holds no durable origin from which to
+	 * reconstruct aperture contents. Resource proof alone does not
+	 * authorize a restore, so the block surface stays gated and every
+	 * request fails with a stable error instead of claiming recovery.
+	 */
+	dev_err(&pdev->dev,
+		"BAR0 revalidated but aperture contents are unprovable; disconnecting block surface\n");
+	rs_dev->state = RAMSHARED_DEV_UNAVAILABLE;
+	return PCI_ERS_RESULT_DISCONNECT;
 }
 
 static void ramshared_pci_resume(struct pci_dev *pdev)
 {
+	struct ramshared_device *rs_dev;
+
 	dev_info(&pdev->dev, "PCIe link resumed\n");
+
+	rs_dev = pci_get_drvdata(pdev);
+	if (!rs_dev)
+		return;
+
+	/*
+	 * Resume restores the link, not the backing store. The queue stays
+	 * stopped and the state gate stays closed; see
+	 * ramshared_pci_slot_reset.
+	 */
+	dev_warn(&pdev->dev,
+		 "link resumed with backing-store state %d; requests stay gated\n",
+		 rs_dev->state);
 }
 
 static const struct pci_error_handlers ramshared_pci_err_handler = {

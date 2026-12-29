@@ -18,6 +18,7 @@ Block
    kyber-iosched
    null_blk
    pr
+   ramshared
    stat
    switching-sched
    writeback_cache_control

@@ -777,20 +777,13 @@ struct vmbus_device {
 
 #define VMBUS_DEFAULT_MAX_PKT_SIZE 4096
 
-struct vmbus_gpadl {
-	u32 gpadl_handle;
-	u32 size;
-	void *buffer;
-	bool decrypted;
-	bool leak;
-};
-
 struct vmbus_buffer {
 	void *addr;
 	struct page **chunks;
 	struct page **pages;
+	u32 size;
 	u32 chunk_cnt;
-	struct vmbus_gpadl gpadl;
+	u32 gpadl_handle;
 	bool leak;
 };
 
@@ -820,7 +813,7 @@ struct vmbus_channel {
 	bool closer_owns;
 	struct completion rescind_event;
 
-	/* Allocated memory for ring buffer */
+	/* Allocated memory and GPADL state for ring buffer */
 	struct vmbus_buffer ringbuffer;
 	u32 ringbuffer_pagecount;
 	u32 ringbuffer_send_offset;
@@ -1215,28 +1208,15 @@ extern int vmbus_sendpacket_mpb_desc(struct vmbus_channel *channel,
 				     u32 bufferlen,
 				     u64 requestid);
 
-extern int vmbus_establish_gpadl(struct vmbus_channel *channel,
-				      void *kbuffer,
-				      u32 size,
-				      struct vmbus_gpadl *gpadl);
+extern int vmbus_alloc_buffer(struct vmbus_channel *channel, u32 size,
+			      bool confidential, struct vmbus_buffer *buffer);
+extern void vmbus_free_buffer(struct vmbus_buffer *buffer);
 
-extern int vmbus_establish_gpadl_caller_decrypted(struct vmbus_channel *channel,
-						  void *kbuffer,
-						  u32 size,
-						  bool *leak,
-						  struct vmbus_gpadl *gpadl);
+extern int vmbus_establish_gpadl(struct vmbus_channel *channel,
+				 struct vmbus_buffer *buffer);
 
 extern int vmbus_teardown_gpadl(struct vmbus_channel *channel,
-				     struct vmbus_gpadl *gpadl);
-
-extern void *vmbus_alloc_buffer(struct vmbus_channel *channel,
-				u32 size,
-				bool confidential,
-				struct page ***chunks_out,
-				u32 *chunk_cnt_out);
-
-extern void vmbus_free_buffer(void *addr, struct page **chunks, u32 chunk_cnt);
-void vmbus_release_buffer(struct vmbus_buffer *buffer);
+				struct vmbus_buffer *buffer);
 
 void vmbus_reset_channel_cb(struct vmbus_channel *channel);
 

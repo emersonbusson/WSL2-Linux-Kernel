@@ -13,9 +13,9 @@
 #include <linux/wait.h>
 #include <linux/mm.h>
 #include <linux/overflow.h>
+#include <linux/log2.h>
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
-#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/hyperv.h>
 #include <linux/uio.h>
@@ -89,14 +89,14 @@ static inline u32 hv_ring_gpadl_send_hvpgoffset(u32 offset)
  *                  the gpadl
  *
  * @type: the type of the gpadl
- * @kbuffer: the pointer to the gpadl in the guest
- * @size: the total size (in bytes) of the gpadl
+ * @buffer: the guest buffer described by the gpadl
  * @send_offset: the offset (in bytes) where the send ringbuffer starts in the
  *               virtual address space of the guest
  * @i: the index
  */
-static inline u64 hv_gpadl_hvpfn(enum hv_gpadl_type type, void *kbuffer,
-				 u32 size, u32 send_offset, int i)
+static inline u64 hv_gpadl_hvpfn(enum hv_gpadl_type type,
+				 const struct vmbus_buffer *buffer,
+				 u32 send_offset, int i)
 {
 	int send_idx = hv_ring_gpadl_send_hvpgoffset(send_offset);
 	unsigned long delta = 0UL;
@@ -117,7 +117,15 @@ static inline u64 hv_gpadl_hvpfn(enum hv_gpadl_type type, void *kbuffer,
 		break;
 	}
 
-	return virt_to_hvpfn(kbuffer + delta + (HV_HYP_PAGE_SIZE * i));
+	delta += (unsigned long)i << HV_HYP_PAGE_SHIFT;
+	if (buffer->pages) {
+		struct page *page = buffer->pages[delta >> PAGE_SHIFT];
+
+		return (page_to_phys(page) + offset_in_page(delta)) >>
+		       HV_HYP_PAGE_SHIFT;
+	}
+
+	return virt_to_hvpfn(buffer->addr + delta);
 }
 
 /*
@@ -153,15 +161,13 @@ EXPORT_SYMBOL_GPL(vmbus_setevent);
 /* vmbus_free_ring - drop mapping of ring buffer */
 void vmbus_free_ring(struct vmbus_channel *channel)
 {
-	struct vmbus_buffer *buffer = &channel->ringbuffer;
+	/* Drain kernfs faults and revoke user mappings before freeing pages. */
+	if (channel->ring_sysfs_visible)
+		hv_remove_ring_sysfs(channel);
 
 	hv_ringbuffer_cleanup(&channel->outbound);
 	hv_ringbuffer_cleanup(&channel->inbound);
-
-	if (!buffer->addr)
-		return;
-
-	vmbus_release_buffer(buffer);
+	vmbus_free_buffer(&channel->ringbuffer);
 }
 EXPORT_SYMBOL_GPL(vmbus_free_ring);
 
@@ -170,31 +176,35 @@ int vmbus_alloc_ring(struct vmbus_channel *newchannel,
 		     u32 send_size, u32 recv_size)
 {
 	struct vmbus_buffer *buffer = &newchannel->ringbuffer;
-	u32 size;
-	u32 i;
+	u32 size, page_cnt, i;
+	int ret;
 
 	if (!send_size || !recv_size ||
 	    send_size % PAGE_SIZE || recv_size % PAGE_SIZE ||
 	    check_add_overflow(send_size, recv_size, &size))
 		return -EINVAL;
 
-	buffer->addr = vmbus_alloc_buffer(newchannel, size,
-					  newchannel->co_ring_buffer,
-					  &buffer->chunks, &buffer->chunk_cnt);
-	if (!buffer->addr)
-		return -ENOMEM;
+	ret = vmbus_alloc_buffer(newchannel, size, newchannel->co_ring_buffer,
+				 buffer);
+	if (ret)
+		return ret;
 
-	newchannel->ringbuffer_pagecount = size >> PAGE_SHIFT;
-	newchannel->ringbuffer_send_offset = send_size >> PAGE_SHIFT;
-	buffer->pages = kvcalloc(newchannel->ringbuffer_pagecount,
-				 sizeof(*buffer->pages), GFP_KERNEL);
+	page_cnt = size >> PAGE_SHIFT;
 	if (!buffer->pages) {
-		vmbus_release_buffer(buffer);
-		return -ENOMEM;
+		buffer->pages = kvcalloc(page_cnt, sizeof(*buffer->pages),
+					 GFP_KERNEL);
+		if (!buffer->pages) {
+			vmbus_free_buffer(buffer);
+			return -ENOMEM;
+		}
+
+		for (i = 0; i < page_cnt; i++)
+			buffer->pages[i] = vmalloc_to_page(buffer->addr +
+							 (i << PAGE_SHIFT));
 	}
 
-	for (i = 0; i < newchannel->ringbuffer_pagecount; i++)
-		buffer->pages[i] = vmalloc_to_page(buffer->addr + (i << PAGE_SHIFT));
+	newchannel->ringbuffer_pagecount = page_cnt;
+	newchannel->ringbuffer_send_offset = send_size >> PAGE_SHIFT;
 
 	return 0;
 }
@@ -316,8 +326,8 @@ EXPORT_SYMBOL_GPL(vmbus_send_modifychannel);
 /*
  * create_gpadl_header - Creates a gpadl for the specified buffer
  */
-static int create_gpadl_header(enum hv_gpadl_type type, void *kbuffer,
-			       u32 size, u32 send_offset,
+static int create_gpadl_header(enum hv_gpadl_type type,
+			       const struct vmbus_buffer *buffer, u32 send_offset,
 			       struct vmbus_channel_msginfo **msginfo)
 {
 	int i;
@@ -326,11 +336,14 @@ static int create_gpadl_header(enum hv_gpadl_type type, void *kbuffer,
 	struct vmbus_channel_gpadl_body *gpadl_body;
 	struct vmbus_channel_msginfo *msgheader;
 	struct vmbus_channel_msginfo *msgbody = NULL;
-	u32 msgsize;
+	u32 msgsize, range_buflen;
 
 	int pfnsum, pfncount, pfnleft, pfncurr, pfnsize;
 
-	pagecount = hv_gpadl_size(type, size) >> HV_HYP_PAGE_SHIFT;
+	pagecount = hv_gpadl_size(type, buffer->size) >> HV_HYP_PAGE_SHIFT;
+	range_buflen = sizeof(struct gpa_range) + pagecount * sizeof(u64);
+	if (range_buflen > U16_MAX)
+		return -E2BIG;
 
 	pfnsize = MAX_SIZE_CHANNEL_MESSAGE -
 		  sizeof(struct vmbus_channel_gpadl_header) -
@@ -350,13 +363,12 @@ static int create_gpadl_header(enum hv_gpadl_type type, void *kbuffer,
 	gpadl_header = (struct vmbus_channel_gpadl_header *)
 		msgheader->msg;
 	gpadl_header->rangecount = 1;
-	gpadl_header->range_buflen = sizeof(struct gpa_range) +
-				 pagecount * sizeof(u64);
+	gpadl_header->range_buflen = range_buflen;
 	gpadl_header->range[0].byte_offset = 0;
-	gpadl_header->range[0].byte_count = hv_gpadl_size(type, size);
+	gpadl_header->range[0].byte_count = hv_gpadl_size(type, buffer->size);
 	for (i = 0; i < pfncount; i++)
 		gpadl_header->range[0].pfn_array[i] = hv_gpadl_hvpfn(
-			type, kbuffer, size, send_offset, i);
+			type, buffer, send_offset, i);
 	*msginfo = msgheader;
 
 	pfnsum = pfncount;
@@ -406,7 +418,7 @@ static int create_gpadl_header(enum hv_gpadl_type type, void *kbuffer,
 		 */
 		for (i = 0; i < pfncurr; i++)
 			gpadl_body->pfn[i] = hv_gpadl_hvpfn(type,
-				kbuffer, size, send_offset, pfnsum + i);
+				buffer, send_offset, pfnsum + i);
 
 		/* add to msg header */
 		list_add_tail(&msgbody->msglistentry, &msgheader->submsglist);
@@ -415,18 +427,6 @@ static int create_gpadl_header(enum hv_gpadl_type type, void *kbuffer,
 	}
 
 	return 0;
-}
-
-static void vmbus_free_channel_msginfo(struct vmbus_channel_msginfo *msginfo)
-{
-	struct vmbus_channel_msginfo *submsginfo, *tmp;
-
-	list_for_each_entry_safe(submsginfo, tmp, &msginfo->submsglist,
-				 msglistentry) {
-		kfree(submsginfo);
-	}
-
-	kfree(msginfo);
 }
 
 /*
@@ -438,58 +438,31 @@ static void vmbus_free_channel_msginfo(struct vmbus_channel_msginfo *msginfo)
  * @size: page-size multiple
  * @send_offset: the offset (in bytes) where the send ring buffer starts,
  *              should be 0 for BUFFER type gpadl
- * @memory_prepared: whether memory has already been decrypted
- * @leak: flag indicating memory must be leaked on failure
- * @gpadl: output gpadl
+ * @gpadl_handle: some funky thing
  */
 static int __vmbus_establish_gpadl(struct vmbus_channel *channel,
-				   enum hv_gpadl_type type, void *kbuffer,
-				   u32 size, u32 send_offset, bool memory_prepared,
-				   bool *leak,
-				   struct vmbus_gpadl *gpadl)
+				   enum hv_gpadl_type type,
+				   struct vmbus_buffer *buffer,
+				   u32 send_offset)
 {
 	struct vmbus_channel_gpadl_header *gpadlmsg;
 	struct vmbus_channel_gpadl_body *gpadl_body;
 	struct vmbus_channel_msginfo *msginfo = NULL;
-	struct vmbus_channel_msginfo *submsginfo;
+	struct vmbus_channel_msginfo *submsginfo, *tmp;
 	struct list_head *curr;
 	u32 next_gpadl_handle;
 	unsigned long flags;
 	bool posted = false;
 	int ret = 0;
 
-	if (leak)
-		*leak = false;
-	gpadl->leak = false;
+	buffer->leak = false;
 
 	next_gpadl_handle =
 		(atomic_inc_return(&vmbus_connection.next_gpadl_handle) - 1);
 
-	ret = create_gpadl_header(type, kbuffer, size, send_offset, &msginfo);
-	if (ret) {
-		gpadl->decrypted = false;
+	ret = create_gpadl_header(type, buffer, send_offset, &msginfo);
+	if (ret)
 		return ret;
-	}
-
-	gpadl->decrypted = !memory_prepared &&
-		!((channel->co_external_memory && type == HV_GPADL_BUFFER) ||
-		  (channel->co_ring_buffer && type == HV_GPADL_RING));
-	if (gpadl->decrypted) {
-		/*
-		 * The "decrypted" flag being true assumes that set_memory_decrypted() succeeds.
-		 * But if it fails, the encryption state of the memory is unknown. In that case,
-		 * leave "decrypted" as true to ensure the memory is leaked instead of going back
-		 * on the free list.
-		 */
-		ret = set_memory_decrypted((unsigned long)kbuffer,
-					   PFN_UP(size));
-		if (ret) {
-			dev_warn(&channel->device_obj->device,
-				 "Failed to set host visibility for new GPADL %d.\n",
-				 ret);
-			return ret;
-		}
-	}
 
 	init_completion(&msginfo->waitevent);
 	msginfo->waiting_channel = channel;
@@ -509,8 +482,6 @@ static int __vmbus_establish_gpadl(struct vmbus_channel *channel,
 		goto cleanup;
 	}
 
-	/* A failed post may still have reached the host. */
-	posted = true;
 	ret = vmbus_post_msg(gpadlmsg, msginfo->msgsize -
 			     sizeof(*msginfo), true);
 
@@ -518,6 +489,7 @@ static int __vmbus_establish_gpadl(struct vmbus_channel *channel,
 
 	if (ret != 0)
 		goto cleanup;
+	posted = true;
 
 	list_for_each(curr, &msginfo->submsglist) {
 		submsginfo = (struct vmbus_channel_msginfo *)curr;
@@ -555,226 +527,143 @@ static int __vmbus_establish_gpadl(struct vmbus_channel *channel,
 	}
 
 	/* At this point, we received the gpadl created msg */
-	gpadl->gpadl_handle = gpadlmsg->gpadl;
-	gpadl->buffer = kbuffer;
-	gpadl->size = size;
+	buffer->gpadl_handle = gpadlmsg->gpadl;
 	posted = false;
 
 cleanup:
 	spin_lock_irqsave(&vmbus_connection.channelmsg_lock, flags);
 	list_del(&msginfo->msglistentry);
 	spin_unlock_irqrestore(&vmbus_connection.channelmsg_lock, flags);
-
-	vmbus_free_channel_msginfo(msginfo);
-
-	if (ret && posted) {
-		gpadl->leak = true;
-		if (leak)
-			*leak = true;
+	list_for_each_entry_safe(submsginfo, tmp, &msginfo->submsglist,
+				 msglistentry) {
+		kfree(submsginfo);
 	}
 
-	if (ret && !posted) {
-		/*
-		 * If set_memory_encrypted() fails, the decrypted flag is
-		 * left as true so the memory is leaked instead of being
-		 * put back on the free list.
-		 */
-		if (gpadl->decrypted) {
-			if (!set_memory_encrypted((unsigned long)kbuffer, PFN_UP(size)))
-				gpadl->decrypted = false;
-		}
-	}
+	kfree(msginfo);
+
+	if (ret && posted)
+		buffer->leak = true;
 
 	return ret;
 }
 
-/*
- * vmbus_establish_gpadl - Establish a GPADL for the specified buffer
- *
- * @channel: a channel
- * @kbuffer: from kmalloc or vmalloc
- * @size: page-size multiple
- * @gpadl: output gpadl
- */
-int vmbus_establish_gpadl(struct vmbus_channel *channel, void *kbuffer,
-			  u32 size, struct vmbus_gpadl *gpadl)
+int vmbus_establish_gpadl(struct vmbus_channel *channel,
+			  struct vmbus_buffer *buffer)
 {
-	return __vmbus_establish_gpadl(channel, HV_GPADL_BUFFER, kbuffer, size,
-				       0U, false, NULL, gpadl);
+	return __vmbus_establish_gpadl(channel, HV_GPADL_BUFFER, buffer, 0U);
 }
 EXPORT_SYMBOL_GPL(vmbus_establish_gpadl);
 
-/*
- * vmbus_establish_gpadl_caller_decrypted - Establish a GPADL for a buffer
- * that has already been decrypted by the caller.
- *
- * @channel: a channel
- * @kbuffer: from kmalloc or vmalloc; must already be decrypted by the caller
- * @size: page-size multiple
- * @leak: set when a GPADL message may have reached the host but completion is
- *        uncertain; the caller must retain the backing pages
- * @gpadl: output gpadl
- *
- * The caller is responsible for re-encrypting the buffer before freeing it.
- */
-int vmbus_establish_gpadl_caller_decrypted(struct vmbus_channel *channel,
-					   void *kbuffer, u32 size,
-					   bool *leak,
-					   struct vmbus_gpadl *gpadl)
-{
-	return __vmbus_establish_gpadl(channel, HV_GPADL_BUFFER,
-				       kbuffer, size, 0U, true, leak, gpadl);
-}
-EXPORT_SYMBOL_GPL(vmbus_establish_gpadl_caller_decrypted);
-
-/**
- * vmbus_free_buffer - release a buffer allocated by vmbus_alloc_buffer().
- *
- * @addr: buffer address, or NULL if none was allocated (e.g. cleanup from a
- *        failed allocation)
- * @chunks: chunks array from vmbus_alloc_buffer(), or NULL
- * @chunk_cnt: number of entries in @chunks
- *
- * When @chunks is NULL the buffer is a plain vzalloc() allocation.
- *
- * Otherwise tear down the vmap, and for each chunk re-encrypt and free
- * the underlying pages. Any chunk that cannot be re-encrypted is leaked.
- */
-void vmbus_free_buffer(void *addr, struct page **chunks, u32 chunk_cnt)
+void vmbus_free_buffer(struct vmbus_buffer *buffer)
 {
 	u32 i;
 
-	if (!chunks) {
-		vfree(addr);
-		return;
+	kvfree(buffer->pages);
+	if (!buffer->chunks) {
+		/*
+		 * Keep the backing pages out of the allocator even when
+		 * the host may still access them. Drop the guest mapping.
+		 */
+		if (buffer->addr && (buffer->leak || buffer->gpadl_handle)) {
+			for (i = 0; i < buffer->size; i += PAGE_SIZE)
+				get_page(vmalloc_to_page(buffer->addr + i));
+		}
+		vfree(buffer->addr);
+		goto clear;
 	}
 
-	vunmap(addr);
+	vunmap(buffer->addr);
+	if (buffer->leak || buffer->gpadl_handle)
+		goto clear;
 
-	for (i = 0; i < chunk_cnt; i++) {
+	for (i = 0; i < buffer->chunk_cnt; i++) {
 		unsigned long vaddr =
-			(unsigned long)page_address(chunks[i]);
-		unsigned int order = folio_order(page_folio(chunks[i]));
+			(unsigned long)page_address(buffer->chunks[i]);
+		unsigned int order = folio_order(page_folio(buffer->chunks[i]));
 
 		if (set_memory_encrypted(vaddr, 1U << order))
 			continue;
-		__free_pages(chunks[i], order);
+		__free_pages(buffer->chunks[i], order);
 	}
 
-	kvfree(chunks);
+clear:
+	kvfree(buffer->chunks);
+	memset(buffer, 0, sizeof(*buffer));
 }
 EXPORT_SYMBOL_GPL(vmbus_free_buffer);
 
-void vmbus_release_buffer(struct vmbus_buffer *buffer)
+int vmbus_alloc_buffer(struct vmbus_channel *channel, u32 size,
+		       bool confidential, struct vmbus_buffer *buffer)
 {
-	if (!buffer->addr)
-		return;
-
-	kvfree(buffer->pages);
-	if (!buffer->leak && !buffer->gpadl.leak &&
-	    !buffer->gpadl.gpadl_handle)
-		vmbus_free_buffer(buffer->addr, buffer->chunks,
-				  buffer->chunk_cnt);
-	memset(buffer, 0, sizeof(*buffer));
-}
-EXPORT_SYMBOL_GPL(vmbus_release_buffer);
-
-/**
- * vmbus_alloc_buffer - allocate a host-visible, virtually-contiguous buffer.
- *
- * @channel: the channel the buffer will be attached to
- * @size: requested buffer size in bytes (will be rounded up to PAGE_SIZE)
- * @confidential: keep the buffer private to the guest
- * @chunks_out: on success, set to the array of underlying chunks, or NULL when
- *              the buffer was allocated with vzalloc()
- * @chunk_cnt_out: on success, set to the number of chunks
- *
- * Buffers not requiring decryption are allocated with vzalloc().
- *
- * Buffers requiring decryption are allocated as a series of
- * physically-contiguous chunks, starting at MAX_PAGE_ORDER and falling back to
- * smaller orders on allocation failure. Each chunk is transitioned to
- * host-visible via set_memory_decrypted() on its direct-map address, then all
- * chunks are combined into a virtually-contiguous range via vmap().
- *
- * Return: the buffer's virtual address, or NULL on failure.
- */
-void *vmbus_alloc_buffer(struct vmbus_channel *channel,
-			 u32 size,
-			 bool confidential,
-			 struct page ***chunks_out,
-			 u32 *chunk_cnt_out)
-{
-	unsigned long nr_pages = PFN_UP(size);
-	unsigned long remaining = nr_pages;
+	unsigned long nr_pages;
+	unsigned long remaining;
 	unsigned long page_idx = 0;
 	struct page **chunks = NULL;
 	struct page **pages = NULL;
-	int order = MAX_PAGE_ORDER;
 	u32 chunk_cnt = 0;
 	void *addr;
 	u32 i;
 	int ret;
 
-	*chunks_out = NULL;
-	*chunk_cnt_out = 0;
+	memset(buffer, 0, sizeof(*buffer));
 
-	if (!nr_pages)
-		return NULL;
+	if (!size || size > U32_MAX - PAGE_SIZE + 1)
+		return -EINVAL;
 
-	/* If the buffer does not need to be decrypted, just use vzalloc() */
-	if (!hv_is_isolation_supported() || confidential)
-		return vzalloc(nr_pages << PAGE_SHIFT);
+	nr_pages = PFN_UP(size);
+	remaining = nr_pages;
 
-	/* Worst case: every chunk is a single page. */
-	chunks = kvmalloc_objs(*chunks, nr_pages, GFP_KERNEL | __GFP_ZERO);
+	if (!hv_is_isolation_supported() || confidential) {
+		addr = vzalloc_node(nr_pages << PAGE_SHIFT,
+				    cpu_to_node(channel->target_cpu));
+		if (!addr)
+			return -ENOMEM;
+
+		buffer->addr = addr;
+		buffer->size = nr_pages << PAGE_SHIFT;
+		return 0;
+	}
+
+	chunks = kvcalloc(nr_pages, sizeof(*chunks), GFP_KERNEL);
 	if (!chunks)
-		goto err;
+		return -ENOMEM;
 
-	pages = kvmalloc_objs(*pages, nr_pages);
-	if (!pages)
-		goto err;
+	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		kvfree(chunks);
+		return -ENOMEM;
+	}
 
 	while (remaining) {
 		struct page *page;
-		gfp_t gfp;
+		unsigned int order = min_t(unsigned int, MAX_PAGE_ORDER,
+					   ilog2(remaining));
+		unsigned long chunk_pages;
 
-		order = min(order, ilog2(remaining));
+		page = NULL;
+		while (!page) {
+			gfp_t gfp = GFP_KERNEL | __GFP_COMP;
 
-		/*
-		 * Use __GFP_NORETRY | __GFP_NOWARN to avoid OOM-killing,
-		 * but try harder at order 0 since that is the final
-		 * fallback.
-		 * __GFP_COMP stores order information in the page folio.
-		 */
-		gfp = GFP_KERNEL | __GFP_ZERO;
-		if (order)
-			gfp |= __GFP_COMP | __GFP_NORETRY | __GFP_NOWARN;
-
-		page = alloc_pages_node(cpu_to_node(channel->target_cpu),
-					gfp, order);
-		if (!page) {
-			if (!order--)
+			if (order > 0)
+				gfp |= __GFP_NORETRY | __GFP_NOWARN;
+			page = alloc_pages_node(cpu_to_node(channel->target_cpu),
+						gfp, order);
+			if (!page && order == 0)
 				goto err;
-			continue;
+			if (!page)
+				order--;
 		}
 
+		chunk_pages = 1UL << order;
 		ret = set_memory_decrypted((unsigned long)page_address(page),
-					   1U << order);
-		if (ret) {
-			/*
-			 * set_memory_decrypted() failed; the page state is
-			 * unknown so it must be leaked rather than freed.
-			 */
+					   chunk_pages);
+		if (ret)
 			goto err;
-		}
 
 		chunks[chunk_cnt++] = page;
-
-		for (i = 0; i < (1U << order); i++)
+		for (i = 0; i < chunk_pages; i++)
 			pages[page_idx++] = page + i;
-
-		remaining -= 1U << order;
+		remaining -= chunk_pages;
 	}
 
 	addr = vmap(pages, nr_pages, VM_MAP, pgprot_decrypted(PAGE_KERNEL));
@@ -783,15 +672,19 @@ void *vmbus_alloc_buffer(struct vmbus_channel *channel,
 
 	memset(addr, 0, nr_pages << PAGE_SHIFT);
 
-	kvfree(pages);
-	*chunks_out = chunks;
-	*chunk_cnt_out = chunk_cnt;
-	return addr;
+	buffer->pages = pages;
+	buffer->addr = addr;
+	buffer->chunks = chunks;
+	buffer->size = nr_pages << PAGE_SHIFT;
+	buffer->chunk_cnt = chunk_cnt;
+	return 0;
 
 err:
 	kvfree(pages);
-	vmbus_free_buffer(NULL, chunks, chunk_cnt);
-	return NULL;
+	buffer->chunks = chunks;
+	buffer->chunk_cnt = chunk_cnt;
+	vmbus_free_buffer(buffer);
+	return -ENOMEM;
 }
 EXPORT_SYMBOL_GPL(vmbus_alloc_buffer);
 
@@ -804,10 +697,13 @@ EXPORT_SYMBOL_GPL(vmbus_alloc_buffer);
  */
 static u64 *request_arr_init(u32 size)
 {
-	int i;
+	u32 i;
 	u64 *req_arr;
 
-	req_arr = kcalloc(size, sizeof(u64), GFP_KERNEL);
+	if (!size)
+		return NULL;
+
+	req_arr = kvcalloc(size, sizeof(u64), GFP_KERNEL);
 	if (!req_arr)
 		return NULL;
 
@@ -834,9 +730,9 @@ static int vmbus_alloc_requestor(struct vmbus_requestor *rqstor, u32 size)
 	if (!rqst_arr)
 		return -ENOMEM;
 
-	bitmap = bitmap_zalloc(size, GFP_KERNEL);
+	bitmap = kvzalloc(bitmap_size(size), GFP_KERNEL);
 	if (!bitmap) {
-		kfree(rqst_arr);
+		kvfree(rqst_arr);
 		return -ENOMEM;
 	}
 
@@ -855,8 +751,10 @@ static int vmbus_alloc_requestor(struct vmbus_requestor *rqstor, u32 size)
  */
 static void vmbus_free_requestor(struct vmbus_requestor *rqstor)
 {
-	kfree(rqstor->req_arr);
-	bitmap_free(rqstor->req_bitmap);
+	kvfree(rqstor->req_arr);
+	kvfree(rqstor->req_bitmap);
+	rqstor->req_arr = NULL;
+	rqstor->req_bitmap = NULL;
 }
 
 static int __vmbus_open(struct vmbus_channel *newchannel,
@@ -871,6 +769,10 @@ static int __vmbus_open(struct vmbus_channel *newchannel,
 	int err;
 
 	if (userdatalen > MAX_USER_DEFINED_BYTES)
+		return -EINVAL;
+
+	if (!buffer->addr || !buffer->pages || buffer->leak ||
+	    buffer->gpadl_handle)
 		return -EINVAL;
 
 	send_pages = newchannel->ringbuffer_send_offset;
@@ -893,24 +795,21 @@ static int __vmbus_open(struct vmbus_channel *newchannel,
 		newchannel->max_pkt_size = VMBUS_DEFAULT_MAX_PKT_SIZE;
 
 	/* Establish the gpadl for the ring buffer */
-	buffer->gpadl.gpadl_handle = 0;
+	buffer->gpadl_handle = 0;
 
-	err = __vmbus_establish_gpadl(newchannel, HV_GPADL_RING,
-				      buffer->addr,
-				      (send_pages + recv_pages) << PAGE_SHIFT,
-				      newchannel->ringbuffer_send_offset << PAGE_SHIFT,
-				      true, &buffer->leak, &buffer->gpadl);
+	err = __vmbus_establish_gpadl(newchannel, HV_GPADL_RING, buffer,
+				      newchannel->ringbuffer_send_offset << PAGE_SHIFT);
 	if (err)
 		goto error_clean_ring;
 
 	err = hv_ringbuffer_init(&newchannel->outbound,
-				 buffer->addr, send_pages, 0,
+				 buffer->pages, send_pages, 0,
 				 newchannel->co_ring_buffer);
 	if (err)
 		goto error_free_gpadl;
 
 	err = hv_ringbuffer_init(&newchannel->inbound,
-				 buffer->addr + (send_pages << PAGE_SHIFT),
+				 buffer->pages + send_pages,
 				 recv_pages, newchannel->max_pkt_size,
 				 newchannel->co_ring_buffer);
 	if (err)
@@ -932,7 +831,7 @@ static int __vmbus_open(struct vmbus_channel *newchannel,
 	open_msg->header.msgtype = CHANNELMSG_OPENCHANNEL;
 	open_msg->openid = newchannel->offermsg.child_relid;
 	open_msg->child_relid = newchannel->offermsg.child_relid;
-	open_msg->ringbuffer_gpadlhandle = buffer->gpadl.gpadl_handle;
+	open_msg->ringbuffer_gpadlhandle = buffer->gpadl_handle;
 	/*
 	 * The unit of ->downstream_ringbuffer_pageoffset is HV_HYP_PAGE and
 	 * the unit of ->ringbuffer_send_offset (i.e. send_pages) is PAGE, so
@@ -990,8 +889,7 @@ error_clean_msglist:
 error_free_info:
 	kfree(open_info);
 error_free_gpadl:
-	if (vmbus_teardown_gpadl(newchannel, &buffer->gpadl))
-		buffer->leak = true;
+	vmbus_teardown_gpadl(newchannel, buffer);
 error_clean_ring:
 	hv_ringbuffer_cleanup(&newchannel->outbound);
 	hv_ringbuffer_cleanup(&newchannel->inbound);
@@ -1037,17 +935,23 @@ EXPORT_SYMBOL_GPL(vmbus_open);
 /*
  * vmbus_teardown_gpadl -Teardown the specified GPADL handle
  */
-int vmbus_teardown_gpadl(struct vmbus_channel *channel, struct vmbus_gpadl *gpadl)
+int vmbus_teardown_gpadl(struct vmbus_channel *channel,
+			 struct vmbus_buffer *buffer)
 {
 	struct vmbus_channel_gpadl_teardown *msg;
 	struct vmbus_channel_msginfo *info;
 	unsigned long flags;
-	int ret;
+	int ret = 0;
+
+	if (!buffer->gpadl_handle)
+		return 0;
 
 	info = kzalloc(sizeof(*info) +
 		       sizeof(struct vmbus_channel_gpadl_teardown), GFP_KERNEL);
-	if (!info)
+	if (!info) {
+		buffer->leak = true;
 		return -ENOMEM;
+	}
 
 	init_completion(&info->waitevent);
 	info->waiting_channel = channel;
@@ -1056,7 +960,7 @@ int vmbus_teardown_gpadl(struct vmbus_channel *channel, struct vmbus_gpadl *gpad
 
 	msg->header.msgtype = CHANNELMSG_GPADL_TEARDOWN;
 	msg->child_relid = channel->offermsg.child_relid;
-	msg->gpadl = gpadl->gpadl_handle;
+	msg->gpadl = buffer->gpadl_handle;
 
 	spin_lock_irqsave(&vmbus_connection.channelmsg_lock, flags);
 	list_add_tail(&info->msglistentry,
@@ -1076,14 +980,7 @@ int vmbus_teardown_gpadl(struct vmbus_channel *channel, struct vmbus_gpadl *gpad
 
 	wait_for_completion(&info->waitevent);
 
-	gpadl->gpadl_handle = 0;
-
 post_msg_err:
-	/*
-	 * If the channel has been rescinded;
-	 * we will be awakened by the rescind
-	 * handler; set the error code to zero so we don't leak memory.
-	 */
 	if (channel->rescind)
 		ret = 0;
 
@@ -1093,20 +990,10 @@ post_msg_err:
 
 	kfree(info);
 
-	if (!ret && gpadl->decrypted) {
-		int encrypt_ret;
-
-		encrypt_ret = set_memory_encrypted((unsigned long)gpadl->buffer,
-						   PFN_UP(gpadl->size));
-		if (encrypt_ret) {
-			pr_warn("Failed to re-encrypt GPADL buffer: %d\n",
-				encrypt_ret);
-			ret = encrypt_ret;
-		}
-		gpadl->decrypted = !!encrypt_ret;
-	}
-	if (ret)
-		gpadl->leak = true;
+	if (!ret)
+		buffer->gpadl_handle = 0;
+	else
+		buffer->leak = true;
 
 	return ret;
 }
@@ -1174,6 +1061,7 @@ static int vmbus_close_internal(struct vmbus_channel *channel)
 	trace_vmbus_close_internal(msg, ret);
 
 	if (ret) {
+		channel->ringbuffer.leak = true;
 		pr_err("Close failed: close post msg return is %d\n", ret);
 		/*
 		 * If we failed to post the close msg,
@@ -1182,10 +1070,9 @@ static int vmbus_close_internal(struct vmbus_channel *channel)
 	}
 
 	/* Tear down the gpadl for the channel's ring buffer */
-	else if (channel->ringbuffer.gpadl.gpadl_handle) {
-		ret = vmbus_teardown_gpadl(channel, &channel->ringbuffer.gpadl);
+	else if (channel->ringbuffer.gpadl_handle) {
+		ret = vmbus_teardown_gpadl(channel, &channel->ringbuffer);
 		if (ret) {
-			channel->ringbuffer.leak = true;
 			pr_err("Close failed: teardown gpadl return %d\n", ret);
 			/*
 			 * If we failed to teardown gpadl,
@@ -1194,8 +1081,9 @@ static int vmbus_close_internal(struct vmbus_channel *channel)
 		}
 	}
 
-	if (!ret)
-		vmbus_free_requestor(&channel->requestor);
+	hv_ringbuffer_cleanup(&channel->outbound);
+	hv_ringbuffer_cleanup(&channel->inbound);
+	vmbus_free_requestor(&channel->requestor);
 
 	return ret;
 }
@@ -1249,7 +1137,7 @@ int vmbus_disconnect_ring(struct vmbus_channel *channel)
 		mutex_lock(&vmbus_connection.channel_mutex);
 
 		ret = vmbus_close_internal(cur_channel);
-		if (ret == 0)
+		if (!ret || cur_channel->ringbuffer.leak)
 			vmbus_free_ring(cur_channel);
 
 		/*
@@ -1287,6 +1175,8 @@ int vmbus_disconnect_ring(struct vmbus_channel *channel)
 	 */
 	mutex_lock(&vmbus_connection.channel_mutex);
 	ret = vmbus_close_internal(channel);
+	if (channel->ringbuffer.leak)
+		vmbus_free_ring(channel);
 	mutex_unlock(&vmbus_connection.channel_mutex);
 
 	return ret;
@@ -1298,7 +1188,17 @@ EXPORT_SYMBOL_GPL(vmbus_disconnect_ring);
  */
 void vmbus_close(struct vmbus_channel *channel)
 {
-	if (vmbus_disconnect_ring(channel) == 0)
+	int ret;
+
+	if (channel->primary_channel) {
+		mutex_lock(&vmbus_connection.channel_mutex);
+		ret = vmbus_close_internal(channel);
+		mutex_unlock(&vmbus_connection.channel_mutex);
+	} else {
+		ret = vmbus_disconnect_ring(channel);
+	}
+
+	if (!ret || channel->ringbuffer.leak)
 		vmbus_free_ring(channel);
 }
 EXPORT_SYMBOL_GPL(vmbus_close);

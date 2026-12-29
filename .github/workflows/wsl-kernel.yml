@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Author: Emerson Busson
+# Email: emersonbusson@gmail.com
+# GitHub: https://github.com/emersonbusson
+# LinkedIn: https://www.linkedin.com/in/emersonbusson
+# Source: https://github.com/emersonbusson/WSL2-Linux-Kernel
+# File: .github/workflows/wsl-kernel.yml
+name: WSL kernel
+
+on:
+  push:
+    branches: [linux-msft-wsl-6.18.y, 'integration/**']
+  pull_request:
+    branches: [linux-msft-wsl-6.18.y]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wsl-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drivers:
+    name: WSL objects / ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            config: arch/x86/configs/config-wsl
+            cross: ''
+          - arch: arm64
+            config: arch/arm64/configs/config-wsl-arm64
+            cross: aarch64-linux-gnu-
+    env:
+      ARCH: ${{ matrix.arch }}
+      CROSS_COMPILE: ${{ matrix.cross }}
+      KBUILD_OUTPUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          packages=(bc bison flex libelf-dev libssl-dev dwarves)
+          if [[ "$ARCH" == arm64 ]]; then packages+=(gcc-aarch64-linux-gnu); fi
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - name: Configure the target and compile affected drivers
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp "${{ matrix.config }}" out/.config
+          make -s olddefconfig
+          make -s kernelrelease
+          for opt in HYPERV_NET=y HYPERV_VMBUS=y DXGKRNL=y BLK_DEV_UBLK=m ZRAM_WRITEBACK=y; do
+            grep -Fx "CONFIG_$opt" out/.config
+          done
+          targets=(drivers/hv/ drivers/net/hyperv/ drivers/block/ublk_drv.o drivers/block/zram/)
+          objects=(hv/channel hv/ring_buffer hv/vmbus_drv hv/dxgkrnl/dxgvmbus
+                   net/hyperv/netvsc net/hyperv/netvsc_drv net/hyperv/rndis_filter
+                   block/ublk_drv block/zram/zram_drv)
+          if [[ "$ARCH" == x86_64 ]]; then
+            grep -Fx CONFIG_BLK_DEV_RAMSHARED=m out/.config
+            targets+=(drivers/block/ramshared/ drivers/uio/uio_hv_generic.o)
+            objects+=(block/ramshared/ramshared uio/uio_hv_generic)
+          fi
+          make -j"$(nproc)" W=1 "${targets[@]}"
+          for obj in "${objects[@]}"; do test -s "out/drivers/$obj.o"; done
+      - name: Verify KUnit with modular hv_netvsc
+        run: |
+          set -euo pipefail
+          scripts/config --file out/.config -e KUNIT -m HYPERV_NET -e HYPERV_NET_KUNIT_TEST
+          make -s olddefconfig
+          grep -Fx CONFIG_HYPERV_NET=m out/.config
+          grep -Fx CONFIG_HYPERV_NET_KUNIT_TEST=y out/.config
+          make -j"$(nproc)" W=1 drivers/net/hyperv/
+          "${CROSS_COMPILE}nm" out/drivers/net/hyperv/hv_netvsc.o | grep -w rndis_request_suite
+
+  kunit:
+    name: KUnit / ${{ matrix.arch }} / ${{ matrix.pages }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            pages: 4K
+            packages: qemu-system-x86
+          - arch: arm64
+            pages: 64K
+            packages: qemu-system-arm gcc-aarch64-linux-gnu
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install QEMU and build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison flex libelf-dev libssl-dev ${{ matrix.packages }}
+      - name: Boot the test kernel and run the RNDIS suite
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/rndis.config" <<'CONFIG'
+          CONFIG_KUNIT=y
+          CONFIG_NET=y
+          CONFIG_INET=y
+          CONFIG_NETDEVICES=y
+          CONFIG_PCI=y
+          CONFIG_HYPERV=y
+          CONFIG_HYPERV_VMBUS=y
+          CONFIG_HYPERV_NET=y
+          CONFIG_HYPERV_NET_KUNIT_TEST=y
+          CONFIG
+          options=()
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            options+=(--cross_compile=aarch64-linux-gnu- --kconfig_add=CONFIG_ARM64_64K_PAGES=y)
+          else
+            options+=(--kconfig_add=CONFIG_HYPERVISOR_GUEST=y)
+          fi
+          ./tools/testing/kunit/kunit.py run --arch="${{ matrix.arch }}" \
+            --kunitconfig="$RUNNER_TEMP/rndis.config" --jobs="$(nproc)" --timeout=180 \
+            "${options[@]}" hv_netvsc_rndis
+          grep -F 'ok 1 hv_netvsc_rndis' .kunit/test.log

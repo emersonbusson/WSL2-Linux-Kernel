@@ -31,6 +31,8 @@
 
 static struct workqueue_struct *netvsc_wq;
 
+static struct workqueue_struct *netvsc_wq;
+
 static int netvsc_wait_for_nvsp_response(struct hv_device *device,
 					 struct netvsc_device *net_device)
 {
@@ -160,11 +162,51 @@ static void netvsc_subchan_work(struct work_struct *w)
 	rtnl_unlock();
 }
 
+static void __free_netvsc_device(struct netvsc_device *nvdev)
+{
+	int i;
+
+	kfree(nvdev->extension);
+
+	vmbus_free_buffer(&nvdev->recv_buffer);
+	vmbus_free_buffer(&nvdev->send_buffer);
+	bitmap_free(nvdev->send_section_map);
+
+	for (i = 0; i < VRSS_CHANNEL_MAX; i++) {
+		if (xdp_rxq_info_is_reg(&nvdev->chan_table[i].xdp_rxq))
+			xdp_rxq_info_unreg(&nvdev->chan_table[i].xdp_rxq);
+		kfree(nvdev->chan_table[i].recv_buf);
+		vfree(nvdev->chan_table[i].mrc.slots);
+	}
+
+	kvfree(nvdev);
+}
+
+static void free_netvsc_device(struct work_struct *w)
+{
+	struct rcu_work *rwork = to_rcu_work(w);
+
+	__free_netvsc_device(container_of(rwork, struct netvsc_device, rwork));
+}
+
+int netvsc_workqueue_init(void)
+{
+	netvsc_wq = alloc_workqueue("hv_netvsc", WQ_UNBOUND, 0);
+
+	return netvsc_wq ? 0 : -ENOMEM;
+}
+
+void netvsc_workqueue_destroy(void)
+{
+	rcu_barrier();
+	destroy_workqueue(netvsc_wq);
+}
+
 static struct netvsc_device *alloc_net_device(void)
 {
 	struct netvsc_device *net_device;
 
-	net_device = kzalloc(sizeof(struct netvsc_device), GFP_KERNEL);
+	net_device = kvzalloc_obj(struct netvsc_device);
 	if (!net_device)
 		return NULL;
 
@@ -178,36 +220,14 @@ static struct netvsc_device *alloc_net_device(void)
 	init_completion(&net_device->channel_init_wait);
 	init_waitqueue_head(&net_device->subchan_open);
 	INIT_WORK(&net_device->subchan_work, netvsc_subchan_work);
+	INIT_RCU_WORK(&net_device->rwork, free_netvsc_device);
 
 	return net_device;
 }
 
-static void free_netvsc_device(struct rcu_head *head)
-{
-	struct netvsc_device *nvdev
-		= container_of(head, struct netvsc_device, rcu);
-	int i;
-
-	kfree(nvdev->extension);
-
-	if (!nvdev->recv_buf_gpadl_handle.decrypted)
-		vfree(nvdev->recv_buf);
-	if (!nvdev->send_buf_gpadl_handle.decrypted)
-		vfree(nvdev->send_buf);
-	bitmap_free(nvdev->send_section_map);
-
-	for (i = 0; i < VRSS_CHANNEL_MAX; i++) {
-		xdp_rxq_info_unreg(&nvdev->chan_table[i].xdp_rxq);
-		kfree(nvdev->chan_table[i].recv_buf);
-		vfree(nvdev->chan_table[i].mrc.slots);
-	}
-
-	kfree(nvdev);
-}
-
 static void free_netvsc_device_rcu(struct netvsc_device *nvdev)
 {
-	call_rcu(&nvdev->rcu, free_netvsc_device);
+	queue_rcu_work(netvsc_wq, &nvdev->rwork);
 }
 
 static void netvsc_revoke_recv_buf(struct hv_device *device,
@@ -254,6 +274,7 @@ static void netvsc_revoke_recv_buf(struct hv_device *device,
 		if (ret != 0) {
 			netdev_err(ndev, "unable to send "
 				"revoke receive buffer to netvsp\n");
+			net_device->recv_buffer.leak = true;
 			return;
 		}
 		net_device->recv_section_cnt = 0;
@@ -305,6 +326,7 @@ static void netvsc_revoke_send_buf(struct hv_device *device,
 		if (ret != 0) {
 			netdev_err(ndev, "unable to send "
 				   "revoke send buffer to netvsp\n");
+			net_device->send_buffer.leak = true;
 			return;
 		}
 		net_device->send_section_cnt = 0;
@@ -317,9 +339,12 @@ static void netvsc_teardown_recv_gpadl(struct hv_device *device,
 {
 	int ret;
 
-	if (net_device->recv_buf_gpadl_handle.gpadl_handle) {
+	if (net_device->recv_buffer.leak)
+		return;
+
+	if (net_device->recv_buffer.gpadl_handle) {
 		ret = vmbus_teardown_gpadl(device->channel,
-					   &net_device->recv_buf_gpadl_handle);
+					   &net_device->recv_buffer);
 
 		/* If we failed here, we might as well return and have a leak
 		 * rather than continue and a bugchk
@@ -338,9 +363,12 @@ static void netvsc_teardown_send_gpadl(struct hv_device *device,
 {
 	int ret;
 
-	if (net_device->send_buf_gpadl_handle.gpadl_handle) {
+	if (net_device->send_buffer.leak)
+		return;
+
+	if (net_device->send_buffer.gpadl_handle) {
 		ret = vmbus_teardown_gpadl(device->channel,
-					   &net_device->send_buf_gpadl_handle);
+					   &net_device->send_buffer);
 
 		/* If we failed here, we might as well return and have a leak
 		 * rather than continue and a bugchk
@@ -386,12 +414,13 @@ static int netvsc_init_buf(struct hv_device *device,
 		buf_size = min_t(unsigned int, buf_size,
 				 NETVSC_RECEIVE_BUFFER_SIZE_LEGACY);
 
-	net_device->recv_buf = vzalloc(buf_size);
-	if (!net_device->recv_buf) {
+	ret = vmbus_alloc_buffer(device->channel, buf_size,
+				 device->channel->co_external_memory,
+				 &net_device->recv_buffer);
+	if (ret) {
 		netdev_err(ndev,
 			   "unable to allocate receive buffer of size %u\n",
 			   buf_size);
-		ret = -ENOMEM;
 		goto cleanup;
 	}
 
@@ -402,9 +431,8 @@ static int netvsc_init_buf(struct hv_device *device,
 	 * channel.  Note: This call uses the vmbus connection rather
 	 * than the channel to establish the gpadl handle.
 	 */
-	ret = vmbus_establish_gpadl(device->channel, net_device->recv_buf,
-				    buf_size,
-				    &net_device->recv_buf_gpadl_handle);
+	ret = vmbus_establish_gpadl(device->channel,
+				    &net_device->recv_buffer);
 	if (ret != 0) {
 		netdev_err(ndev,
 			"unable to establish receive buffer's gpadl\n");
@@ -415,8 +443,8 @@ static int netvsc_init_buf(struct hv_device *device,
 	init_packet = &net_device->channel_init_pkt;
 	memset(init_packet, 0, sizeof(struct nvsp_message));
 	init_packet->hdr.msg_type = NVSP_MSG1_TYPE_SEND_RECV_BUF;
-	init_packet->msg.v1_msg.send_recv_buf.
-		gpadl_handle = net_device->recv_buf_gpadl_handle.gpadl_handle;
+	init_packet->msg.v1_msg.send_recv_buf.gpadl_handle =
+		net_device->recv_buffer.gpadl_handle;
 	init_packet->msg.v1_msg.
 		send_recv_buf.id = NETVSC_RECEIVE_BUFFER_ID;
 
@@ -494,11 +522,12 @@ static int netvsc_init_buf(struct hv_device *device,
 	buf_size = device_info->send_sections * device_info->send_section_size;
 	buf_size = round_up(buf_size, PAGE_SIZE);
 
-	net_device->send_buf = vzalloc(buf_size);
-	if (!net_device->send_buf) {
+	ret = vmbus_alloc_buffer(device->channel, buf_size,
+				 device->channel->co_external_memory,
+				 &net_device->send_buffer);
+	if (ret) {
 		netdev_err(ndev, "unable to allocate send buffer of size %u\n",
 			   buf_size);
-		ret = -ENOMEM;
 		goto cleanup;
 	}
 	net_device->send_buf_size = buf_size;
@@ -507,9 +536,8 @@ static int netvsc_init_buf(struct hv_device *device,
 	 * channel.  Note: This call uses the vmbus connection rather
 	 * than the channel to establish the gpadl handle.
 	 */
-	ret = vmbus_establish_gpadl(device->channel, net_device->send_buf,
-				    buf_size,
-				    &net_device->send_buf_gpadl_handle);
+	ret = vmbus_establish_gpadl(device->channel,
+				    &net_device->send_buffer);
 	if (ret != 0) {
 		netdev_err(ndev,
 			   "unable to establish send buffer's gpadl\n");
@@ -521,7 +549,7 @@ static int netvsc_init_buf(struct hv_device *device,
 	memset(init_packet, 0, sizeof(struct nvsp_message));
 	init_packet->hdr.msg_type = NVSP_MSG1_TYPE_SEND_SEND_BUF;
 	init_packet->msg.v1_msg.send_send_buf.gpadl_handle =
-		net_device->send_buf_gpadl_handle.gpadl_handle;
+		net_device->send_buffer.gpadl_handle;
 	init_packet->msg.v1_msg.send_send_buf.id = NETVSC_SEND_BUFFER_ID;
 
 	trace_nvsp_send(ndev, init_packet);
@@ -810,15 +838,36 @@ static void netvsc_send_tx_complete(struct net_device *ndev,
 {
 	struct net_device_context *ndev_ctx = netdev_priv(ndev);
 	struct sk_buff *skb;
+	unsigned long flags;
 	u16 q_idx = 0;
 	int queue_sends;
 	u64 cmd_rqst;
 
-	cmd_rqst = channel->request_addr_callback(channel, desc->trans_id);
-	if (cmd_rqst == VMBUS_RQST_ERROR) {
-		netdev_err(ndev, "Invalid transaction ID %llx\n", desc->trans_id);
+	if (!channel->rqstor_size) {
+		netdev_err(ndev, "Invalid transaction ID %llx\n",
+			   desc->trans_id);
 		return;
 	}
+
+	lock_requestor(channel, flags);
+	cmd_rqst = __vmbus_request_addr_match(channel, desc->trans_id,
+					      VMBUS_RQST_ERROR);
+	if (cmd_rqst == VMBUS_RQST_ERROR || cmd_rqst == VMBUS_NO_RQSTOR) {
+		unlock_requestor(channel, flags);
+		netdev_err(ndev, "Invalid transaction ID %llx\n",
+			   desc->trans_id);
+		return;
+	}
+	if (cmd_rqst == (unsigned long)&net_device->channel_init_pkt) {
+		unlock_requestor(channel, flags);
+		if (net_ratelimit())
+			netdev_err(ndev,
+				   "Unexpected TX completion for init packet %llx\n",
+				   desc->trans_id);
+		return;
+	}
+	__vmbus_request_addr_match(channel, desc->trans_id, cmd_rqst);
+	unlock_requestor(channel, flags);
 
 	skb = (struct sk_buff *)(unsigned long)cmd_rqst;
 
@@ -857,7 +906,7 @@ static void netvsc_send_tx_complete(struct net_device *ndev,
 		    (hv_get_avail_to_write_percent(&channel->outbound) >
 		     RING_AVAIL_PERCENT_HIWATER || queue_sends < 1)) {
 			netif_tx_wake_queue(txq);
-			ndev_ctx->eth_stats.wake_queue++;
+			atomic_long_inc(&ndev_ctx->eth_stats.wake_queue);
 		}
 	}
 }
@@ -876,10 +925,28 @@ static void netvsc_send_completion(struct net_device *ndev,
 
 	/* First check if this is a VMBUS completion without data payload */
 	if (!msglen) {
-		cmd_rqst = incoming_channel->request_addr_callback(incoming_channel,
-								   desc->trans_id);
-		if (cmd_rqst == VMBUS_RQST_ERROR) {
-			netdev_err(ndev, "Invalid transaction ID %llx\n", desc->trans_id);
+		unsigned long init_pkt =
+			(unsigned long)&net_device->channel_init_pkt;
+
+		if (!incoming_channel->rqstor_size) {
+			netdev_err(ndev, "Invalid transaction ID %llx\n",
+				   desc->trans_id);
+			return;
+		}
+
+		cmd_rqst = vmbus_request_addr_match(incoming_channel,
+						    desc->trans_id, init_pkt);
+		if (cmd_rqst == VMBUS_RQST_ERROR ||
+		    cmd_rqst == VMBUS_NO_RQSTOR) {
+			netdev_err(ndev, "Invalid transaction ID %llx\n",
+				   desc->trans_id);
+			return;
+		}
+		if (cmd_rqst != init_pkt) {
+			if (net_ratelimit())
+				netdev_err(ndev,
+					   "Unexpected empty completion for trans_id %llx\n",
+					   desc->trans_id);
 			return;
 		}
 
@@ -996,7 +1063,7 @@ static void netvsc_copy_to_send_buf(struct netvsc_device *net_device,
 				    struct hv_page_buffer *pb,
 				    bool xmit_more)
 {
-	char *start = net_device->send_buf;
+	char *start = net_device->send_buffer.addr;
 	char *dest = start + (section_index * net_device->send_section_size)
 		     + pend_size;
 	int i;
@@ -1052,6 +1119,7 @@ void netvsc_dma_unmap(struct hv_device *hv_dev,
 				 DMA_TO_DEVICE);
 
 	kfree(packet->dma_range);
+	packet->dma_range = NULL;
 }
 
 /* netvsc_dma_map - Map swiotlb bounce buffer with data page of
@@ -1097,7 +1165,13 @@ static int netvsc_dma_map(struct hv_device *hv_dev,
 		dma = dma_map_single(&hv_dev->device, src, len,
 				     DMA_TO_DEVICE);
 		if (dma_mapping_error(&hv_dev->device, dma)) {
+			while (i--)
+				dma_unmap_single(&hv_dev->device,
+						 packet->dma_range[i].dma,
+						 packet->dma_range[i].mapping_size,
+						 DMA_TO_DEVICE);
 			kfree(packet->dma_range);
+			packet->dma_range = NULL;
 			return -ENOMEM;
 		}
 
@@ -1223,11 +1297,11 @@ exit:
 
 		if (ring_avail < RING_AVAIL_PERCENT_LOWATER) {
 			netif_tx_stop_queue(txq);
-			ndev_ctx->eth_stats.stop_queue++;
+			atomic_long_inc(&ndev_ctx->eth_stats.stop_queue);
 		}
 	} else if (ret == -EAGAIN) {
 		netif_tx_stop_queue(txq);
-		ndev_ctx->eth_stats.stop_queue++;
+		atomic_long_inc(&ndev_ctx->eth_stats.stop_queue);
 	} else {
 		netdev_err(ndev,
 			   "Unable to send packet pages %u len %u, ret %d\n",
@@ -1239,7 +1313,7 @@ exit:
 	    atomic_read(&nvchan->queue_sends) < 1 &&
 	    !net_device->tx_disable) {
 		netif_tx_wake_queue(txq);
-		ndev_ctx->eth_stats.wake_queue++;
+		atomic_long_inc(&ndev_ctx->eth_stats.wake_queue);
 		if (ret == -EAGAIN)
 			ret = -ENOSPC;
 	}
@@ -1334,7 +1408,7 @@ int netvsc_send(struct net_device *ndev,
 		   net_device->send_section_size) {
 		section_index = netvsc_get_next_send_section(net_device);
 		if (unlikely(section_index == NETVSC_INVALID_INDEX)) {
-			++ndev_ctx->eth_stats.tx_send_full;
+			atomic_long_inc(&ndev_ctx->eth_stats.tx_send_full);
 		} else {
 			move_pkt_msd(&msd_send, &msd_skb, msdp);
 			msd_len = 0;
@@ -1431,7 +1505,7 @@ static int send_recv_completions(struct net_device *ndev,
 		if (unlikely(ret)) {
 			struct net_device_context *ndev_ctx = netdev_priv(ndev);
 
-			++ndev_ctx->eth_stats.rx_comp_busy;
+			atomic_long_inc(&ndev_ctx->eth_stats.rx_comp_busy);
 			return ret;
 		}
 
@@ -1504,7 +1578,7 @@ static int netvsc_receive(struct net_device *ndev,
 	const struct nvsp_message *nvsp = hv_pkt_data(desc);
 	u32 msglen = hv_pkt_datalen(desc);
 	u16 q_idx = channel->offermsg.offer.sub_channel_index;
-	char *recv_buf = net_device->recv_buf;
+	char *recv_buf = net_device->recv_buffer.addr;
 	u32 status = NVSP_STAT_SUCCESS;
 	int i;
 	int count = 0;
@@ -1923,7 +1997,7 @@ cleanup:
 	netif_napi_del(&net_device->chan_table[0].napi);
 
 cleanup2:
-	free_netvsc_device(&net_device->rcu);
+	__free_netvsc_device(net_device);
 
 	return ERR_PTR(ret);
 }

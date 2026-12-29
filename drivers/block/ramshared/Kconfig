@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
-#
-# RamShared block driver configuration
-#
+# Author: Emerson Busson
+# Email: emersonbusson@gmail.com
+# GitHub: https://github.com/emersonbusson
+# LinkedIn: https://www.linkedin.com/in/emersonbusson
+# Source: https://github.com/emersonbusson/ramshared-kernel
+# File: drivers/block/ramshared/Kconfig
 
 config BLK_DEV_RAMSHARED
-	tristate "RamShared Hardware-Accelerated VRAM Block Device"
+	tristate "RamShared experimental PCI storage aperture"
 	depends on BLOCK && PCI && MMU
-	select BLK_MQ_PCI
 	help
-	  This driver provides a high-performance block device backed by
-	  discrete GPU video memory (VRAM) via direct PCIe DMA transfers.
-
-	  To compile this driver as a module, choose M here: the module
-	  will be called ramshared.
+	  Expose a dedicated PCI memory aperture as a volatile block device.
+	  The driver requires explicit identification of the storage device.
+	  Leave disabled on display adapters or devices with an unknown BAR0.
+	  See Documentation/block/ramshared.rst.

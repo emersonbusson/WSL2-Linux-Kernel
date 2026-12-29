@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: Emerson Busson
+ * Email: emersonbusson@gmail.com
+ * GitHub: https://github.com/emersonbusson
+ * LinkedIn: https://www.linkedin.com/in/emersonbusson
+ * Source: https://github.com/emersonbusson/ramshared-kernel
+ * File: drivers/block/ramshared/control.c
+ */
+/*
  * RamShared - IOCTL control operations and bounds checking
  *
  * Copyright (C) 2026 Emerson Busson

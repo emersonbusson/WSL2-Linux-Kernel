@@ -27,8 +27,9 @@
 #include <linux/if_ether.h>
 #include <linux/skbuff.h>
 #include <linux/hyperv.h>
-#include <linux/vmalloc.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
+#include <asm/mshyperv.h>
 
 #include "../hv/hyperv_vmbus.h"
 
@@ -56,12 +57,10 @@ struct hv_uio_private_data {
 	struct hv_device *device;
 	atomic_t refcnt;
 
-	void	*recv_buf;
-	struct vmbus_gpadl recv_gpadl;
+	struct vmbus_buffer recv_buffer;
 	char	recv_name[32];	/* "recv_4294967295" */
 
-	void	*send_buf;
-	struct vmbus_gpadl send_gpadl;
+	struct vmbus_buffer send_buffer;
 	char	send_name[32];
 };
 
@@ -150,22 +149,43 @@ static void hv_uio_rescind(struct vmbus_channel *channel)
 	vmbus_device_unregister(channel->device_obj);
 }
 
-/* Function used for mmap of ring buffer sysfs interface.
- * The ring buffer is allocated as contiguous memory by vmbus_open
+/*
+ * Kernfs holds an active reference while the fault runs and revokes these
+ * mappings when VMBus removes the ring file.
  */
+static vm_fault_t hv_uio_ring_fault(struct vm_fault *vmf)
+{
+	struct vmbus_channel *channel = vmf->vma->vm_private_data;
+
+	if (READ_ONCE(channel->state) != CHANNEL_OPENED_STATE ||
+	    vmf->pgoff >= channel->ringbuffer_pagecount)
+		return VM_FAULT_SIGBUS;
+
+	return vmf_insert_pfn(vmf->vma, vmf->address,
+			      page_to_pfn(channel->ringbuffer.pages[vmf->pgoff]));
+}
+
+static const struct vm_operations_struct hv_uio_ring_vm_ops = {
+	.fault = hv_uio_ring_fault,
+};
+
 static int
 hv_uio_ring_mmap(struct vmbus_channel *channel, struct vm_area_struct *vma)
 {
 	unsigned long pages = vma_pages(vma);
 	pgoff_t offset = vma->vm_pgoff;
 
-	if (channel->state != CHANNEL_OPENED_STATE)
+	if (READ_ONCE(channel->state) != CHANNEL_OPENED_STATE)
 		return -ENODEV;
-	if (offset >= channel->ringbuffer_pagecount ||
+	if (!(vma->vm_flags & VM_MAYSHARE) ||
+	    offset >= channel->ringbuffer_pagecount ||
 	    pages > channel->ringbuffer_pagecount - offset)
 		return -EINVAL;
 
-	return vm_map_pages(vma, channel->ringbuffer.pages + offset, pages);
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	vma->vm_ops = &hv_uio_ring_vm_ops;
+	vma->vm_private_data = channel;
+	return 0;
 }
 
 /* Callback from VMBUS subsystem when new channel created. */
@@ -186,7 +206,13 @@ hv_uio_new_channel(struct vmbus_channel *new_sc)
 	}
 
 	set_channel_read_mode(new_sc, HV_CALL_ISR);
+	mutex_lock(&vmbus_connection.channel_mutex);
+	if (new_sc->state != CHANNEL_OPENED_STATE) {
+		mutex_unlock(&vmbus_connection.channel_mutex);
+		return;
+	}
 	ret = hv_create_ring_sysfs(new_sc, hv_uio_ring_mmap);
+	mutex_unlock(&vmbus_connection.channel_mutex);
 	if (ret) {
 		dev_err(device, "sysfs create ring bin file failed; %d\n", ret);
 		vmbus_close(new_sc);
@@ -197,19 +223,11 @@ hv_uio_new_channel(struct vmbus_channel *new_sc)
 static void
 hv_uio_cleanup(struct hv_device *dev, struct hv_uio_private_data *pdata)
 {
-	if (pdata->send_gpadl.gpadl_handle) {
-		if (vmbus_teardown_gpadl(dev->channel, &pdata->send_gpadl))
-			pdata->send_gpadl.leak = true;
-		if (!pdata->send_gpadl.leak && !pdata->send_gpadl.decrypted)
-			vfree(pdata->send_buf);
-	}
+	vmbus_teardown_gpadl(dev->channel, &pdata->send_buffer);
+	vmbus_free_buffer(&pdata->send_buffer);
 
-	if (pdata->recv_gpadl.gpadl_handle) {
-		if (vmbus_teardown_gpadl(dev->channel, &pdata->recv_gpadl))
-			pdata->recv_gpadl.leak = true;
-		if (!pdata->recv_gpadl.leak && !pdata->recv_gpadl.decrypted)
-			vfree(pdata->recv_buf);
-	}
+	vmbus_teardown_gpadl(dev->channel, &pdata->recv_buffer);
+	vmbus_free_buffer(&pdata->recv_buffer);
 }
 
 /* VMBus primary channel is opened on first use */
@@ -256,9 +274,15 @@ hv_uio_probe(struct hv_device *dev,
 {
 	struct vmbus_channel *channel = dev->channel;
 	struct hv_uio_private_data *pdata;
-	void *ring_buffer;
 	int ret;
 	size_t ring_size = hv_dev_ring_size(channel);
+
+	/*
+	 * UIO cannot revoke all character-device VMAs before VMBus
+	 * converts shared pages back to private memory.
+	 */
+	if (hv_is_isolation_supported())
+		return -EOPNOTSUPP;
 
 	if (!ring_size)
 		ring_size = SZ_2M;
@@ -287,10 +311,10 @@ hv_uio_probe(struct hv_device *dev,
 
 	/* mem resources */
 	pdata->info.mem[TXRX_RING_MAP].name = "txrx_rings";
-	ring_buffer = channel->ringbuffer.addr;
-	pdata->info.mem[TXRX_RING_MAP].addr = (uintptr_t)ring_buffer;
-	pdata->info.mem[TXRX_RING_MAP].size
-		= channel->ringbuffer_pagecount << PAGE_SHIFT;
+	pdata->info.mem[TXRX_RING_MAP].addr =
+		(uintptr_t)channel->ringbuffer.addr;
+	pdata->info.mem[TXRX_RING_MAP].size =
+		channel->ringbuffer_pagecount << PAGE_SHIFT;
 	pdata->info.mem[TXRX_RING_MAP].memtype = UIO_MEM_VIRTUAL;
 
 	pdata->info.mem[INT_PAGE_MAP].name = "int_page";
@@ -306,48 +330,40 @@ hv_uio_probe(struct hv_device *dev,
 	pdata->info.mem[MON_PAGE_MAP].memtype = UIO_MEM_LOGICAL;
 
 	if (channel->device_id == HV_NIC) {
-		pdata->recv_buf = vzalloc(RECV_BUFFER_SIZE);
-		if (!pdata->recv_buf) {
-			ret = -ENOMEM;
+		ret = vmbus_alloc_buffer(channel, RECV_BUFFER_SIZE,
+					 channel->co_external_memory,
+					 &pdata->recv_buffer);
+		if (ret)
 			goto fail_free_ring;
-		}
 
-		ret = vmbus_establish_gpadl(channel, pdata->recv_buf,
-					    RECV_BUFFER_SIZE, &pdata->recv_gpadl);
-		if (ret) {
-			if (!pdata->recv_gpadl.leak &&
-			    !pdata->recv_gpadl.decrypted)
-				vfree(pdata->recv_buf);
+		ret = vmbus_establish_gpadl(channel, &pdata->recv_buffer);
+		if (ret)
 			goto fail_close;
-		}
 
 		/* put Global Physical Address Label in name */
 		snprintf(pdata->recv_name, sizeof(pdata->recv_name),
-			 "recv:%u", pdata->recv_gpadl.gpadl_handle);
+			 "recv:%u", pdata->recv_buffer.gpadl_handle);
 		pdata->info.mem[RECV_BUF_MAP].name = pdata->recv_name;
-		pdata->info.mem[RECV_BUF_MAP].addr = (uintptr_t)pdata->recv_buf;
+		pdata->info.mem[RECV_BUF_MAP].addr =
+			(uintptr_t)pdata->recv_buffer.addr;
 		pdata->info.mem[RECV_BUF_MAP].size = RECV_BUFFER_SIZE;
 		pdata->info.mem[RECV_BUF_MAP].memtype = UIO_MEM_VIRTUAL;
 
-		pdata->send_buf = vzalloc(SEND_BUFFER_SIZE);
-		if (!pdata->send_buf) {
-			ret = -ENOMEM;
+		ret = vmbus_alloc_buffer(channel, SEND_BUFFER_SIZE,
+					 channel->co_external_memory,
+					 &pdata->send_buffer);
+		if (ret)
 			goto fail_close;
-		}
 
-		ret = vmbus_establish_gpadl(channel, pdata->send_buf,
-					    SEND_BUFFER_SIZE, &pdata->send_gpadl);
-		if (ret) {
-			if (!pdata->send_gpadl.leak &&
-			    !pdata->send_gpadl.decrypted)
-				vfree(pdata->send_buf);
+		ret = vmbus_establish_gpadl(channel, &pdata->send_buffer);
+		if (ret)
 			goto fail_close;
-		}
 
 		snprintf(pdata->send_name, sizeof(pdata->send_name),
-			 "send:%u", pdata->send_gpadl.gpadl_handle);
+			 "send:%u", pdata->send_buffer.gpadl_handle);
 		pdata->info.mem[SEND_BUF_MAP].name = pdata->send_name;
-		pdata->info.mem[SEND_BUF_MAP].addr = (uintptr_t)pdata->send_buf;
+		pdata->info.mem[SEND_BUF_MAP].addr =
+			(uintptr_t)pdata->send_buffer.addr;
 		pdata->info.mem[SEND_BUF_MAP].size = SEND_BUFFER_SIZE;
 		pdata->info.mem[SEND_BUF_MAP].memtype = UIO_MEM_VIRTUAL;
 	}
@@ -390,12 +406,16 @@ static void
 hv_uio_remove(struct hv_device *dev)
 {
 	struct hv_uio_private_data *pdata = hv_get_drvdata(dev);
+	struct device *uio_dev;
 
 	if (!pdata)
 		return;
 
-	hv_remove_ring_sysfs(dev->channel);
+	/* Channel interrupts can still notify UIO until disconnect drains them. */
+	uio_dev = get_device(&pdata->info.uio_dev->dev);
 	uio_unregister_device(&pdata->info);
+	vmbus_disconnect_ring(dev->channel);
+	put_device(uio_dev);
 	hv_uio_cleanup(dev, pdata);
 
 	vmbus_free_ring(dev->channel);

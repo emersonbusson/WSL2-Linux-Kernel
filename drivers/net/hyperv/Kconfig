@@ -6,3 +6,13 @@ config HYPERV_NET
 	select NLS
 	help
 	  Select this option to enable the Hyper-V virtual network driver.
+
+config HYPERV_NET_KUNIT_TEST
+	bool "KUnit tests for Hyper-V RNDIS requests" if !KUNIT_ALL_TESTS
+	depends on HYPERV_NET != n && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check request allocation and translation to Hyper-V page buffers.
+	  The suite is linked into hv_netvsc, including when it is a module.
+	  Exercise both Hyper-V and native page boundaries with vmalloc.
+	  No synthetic network adapter is required.

@@ -2128,6 +2128,14 @@ Kernel parameters
 			which allow the hypervisor to 'idle' the guest
 			on lock contention.
 
+	hv_unfair_spinlocks=
+			[ARM64,HYPER_V,EARLY]
+			Use unfair test-and-test-and-set spinlocks instead of
+			queued spinlocks when running under Hyper-V.
+			Format: 0 | 1
+			Default: 0 (disabled). Set to 1 to enable unfair spinlocks.
+			Has no effect outside Hyper-V.
+
 	hw_protection=	[HW]
 			Format: reboot | shutdown
 
@@ -6472,6 +6480,9 @@ Kernel parameters
 			12 megabytes of 4096 alignment for ramoops:
 
 			reserve_mem=12M:4096:oops ramoops.mem_name=oops
+
+			Both the size and the alignment must be multiples of
+			the page size.
 
 	reservetop=	[X86-32,EARLY]
 			Format: nn[KMG]

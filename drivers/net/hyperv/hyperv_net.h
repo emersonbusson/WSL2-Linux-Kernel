@@ -222,6 +222,8 @@ extern u32 netvsc_ring_bytes;
 
 struct netvsc_device *netvsc_device_add(struct hv_device *device,
 					const struct netvsc_device_info *info);
+int netvsc_workqueue_init(void);
+void netvsc_workqueue_destroy(void);
 int netvsc_alloc_recv_comp_ring(struct netvsc_device *net_device, u32 q_idx);
 void netvsc_device_remove(struct hv_device *device);
 int netvsc_send(struct net_device *net,
@@ -978,17 +980,17 @@ struct netvsc_stats_rx {
 };
 
 struct netvsc_ethtool_stats {
-	unsigned long tx_scattered;
-	unsigned long tx_no_memory;
-	unsigned long tx_no_space;
-	unsigned long tx_too_big;
-	unsigned long tx_busy;
-	unsigned long tx_send_full;
-	unsigned long rx_comp_busy;
-	unsigned long rx_no_memory;
-	unsigned long stop_queue;
-	unsigned long wake_queue;
-	unsigned long vlan_error;
+	atomic_long_t tx_scattered;
+	atomic_long_t tx_no_memory;
+	atomic_long_t tx_no_space;
+	atomic_long_t tx_too_big;
+	atomic_long_t tx_busy;
+	atomic_long_t tx_send_full;
+	atomic_long_t rx_comp_busy;
+	atomic_long_t rx_no_memory;
+	atomic_long_t stop_queue;
+	atomic_long_t wake_queue;
+	atomic_long_t vlan_error;
 };
 
 struct netvsc_ethtool_pcpu_stats {
@@ -1174,17 +1176,15 @@ struct netvsc_device {
 	bool tx_disable; /* if true, do not wake up queue again */
 
 	/* Receive buffer allocated by us but manages by NetVSP */
-	void *recv_buf;
+	struct vmbus_buffer recv_buffer;
 	u32 recv_buf_size; /* allocated bytes */
-	struct vmbus_gpadl recv_buf_gpadl_handle;
 	u32 recv_section_cnt;
 	u32 recv_section_size;
 	u32 recv_completion_cnt;
 
 	/* Send buffer allocated by us */
-	void *send_buf;
+	struct vmbus_buffer send_buffer;
 	u32 send_buf_size;
-	struct vmbus_gpadl send_buf_gpadl_handle;
 	u32 send_section_cnt;
 	u32 send_section_size;
 	unsigned long *send_section_map;
@@ -1213,7 +1213,7 @@ struct netvsc_device {
 
 	struct netvsc_channel chan_table[VRSS_CHANNEL_MAX];
 
-	struct rcu_head rcu;
+	struct rcu_work rwork;
 };
 
 /* NdisInitialize message */

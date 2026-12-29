@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: Emerson Busson
+ * Email: emersonbusson@gmail.com
+ * GitHub: https://github.com/emersonbusson
+ * LinkedIn: https://www.linkedin.com/in/emersonbusson
+ * Source: https://github.com/emersonbusson/ramshared-kernel
+ * File: drivers/block/ramshared/queue.c
+ */
+/*
  * RamShared - blk-mq multi-queue request handling & hardware limit setup
  *
  * Copyright (C) 2026 Emerson Busson
@@ -32,7 +40,6 @@ static blk_status_t ramshared_process_bio(struct ramshared_device *rs_dev,
 {
 	struct bio_vec bvec;
 	struct bvec_iter iter;
-	unsigned int op = bio_op(bio);
 	void __iomem *vram_ptr;
 
 	if (unlikely(!IS_ALIGNED(pos, RAMSHARED_SECTOR_SIZE) ||
@@ -59,12 +66,12 @@ static blk_status_t ramshared_process_bio(struct ramshared_device *rs_dev,
 		void *src_or_dst = bvec_kmap_local(&bvec);
 		size_t len = bvec.bv_len;
 
-		if (op == REQ_OP_READ) {
+		if (bio_op(bio) == REQ_OP_READ) {
 			dma_rmb();
 			memcpy_fromio(src_or_dst, vram_ptr, len);
 			flush_dcache_page(bvec.bv_page);
 			atomic64_add(len, &rs_dev->read_bytes);
-		} else if (op == REQ_OP_WRITE) {
+		} else if (bio_op(bio) == REQ_OP_WRITE) {
 			memcpy_toio(vram_ptr, src_or_dst, len);
 			dma_wmb();
 			atomic64_add(len, &rs_dev->write_bytes);
@@ -89,6 +96,14 @@ static blk_status_t ramshared_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	if (unlikely(!rs_dev || !rs_dev->dma.cpu_addr))
 		return ramshared_errno_to_blk_status(-EIO);
+
+	/*
+	 * A gated backing store fails every request with a stable
+	 * error. The aperture contents are not served as intact after a
+	 * channel error that this driver cannot prove harmless.
+	 */
+	if (unlikely(rs_dev->state != RAMSHARED_DEV_LIVE))
+		return ramshared_errno_to_blk_status(-ENODEV);
 
 	if (unlikely(check_shl_overflow((loff_t)blk_rq_pos(rq), RAMSHARED_SECTOR_SHIFT, &pos)))
 		return ramshared_errno_to_blk_status(-ERANGE);
