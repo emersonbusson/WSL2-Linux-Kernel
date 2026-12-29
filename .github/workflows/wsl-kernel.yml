@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Author: Emerson Busson
+# Email: emersonbusson@gmail.com
+# GitHub: https://github.com/emersonbusson
+# LinkedIn: https://www.linkedin.com/in/emersonbusson
+# Source: https://github.com/emersonbusson/WSL2-Linux-Kernel
+# File: .github/workflows/wsl-kernel.yml
+name: WSL kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wsl-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drivers:
+    name: WSL objects / ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            config: arch/x86/configs/config-wsl
+            cross: ''
+          - arch: arm64
+            config: arch/arm64/configs/config-wsl-arm64
+            cross: aarch64-linux-gnu-
+    env:
+      ARCH: ${{ matrix.arch }}
+      CROSS_COMPILE: ${{ matrix.cross }}
+      KBUILD_OUTPUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          packages=(bc bison flex libelf-dev libssl-dev dwarves)
+          if [[ "$ARCH" == arm64 ]]; then packages+=(gcc-aarch64-linux-gnu); fi
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - name: Configure the target and compile affected drivers
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp "${{ matrix.config }}" out/.config
+          make -s olddefconfig
+          make -s kernelrelease
+          for opt in HYPERV_NET=y HYPERV_VMBUS=y DXGKRNL=y BLK_DEV_UBLK=m ZRAM_WRITEBACK=y; do
+            grep -Fx "CONFIG_$opt" out/.config
+          done
+          targets=(drivers/hv/ drivers/net/hyperv/ drivers/block/ublk_drv.o drivers/block/zram/)
+          objects=(hv/channel hv/ring_buffer hv/vmbus_drv hv/dxgkrnl/dxgvmbus
+                   net/hyperv/netvsc net/hyperv/netvsc_drv net/hyperv/rndis_filter
+                   block/ublk_drv block/zram/zram_drv)
+          if [[ "$ARCH" == x86_64 ]]; then
+            grep -Fx CONFIG_BLK_DEV_RAMSHARED=m out/.config
+            targets+=(drivers/block/ramshared/ drivers/uio/uio_hv_generic.o)
+            objects+=(block/ramshared/ramshared uio/uio_hv_generic)
+          fi
+          make -j"$(nproc)" W=1 "${targets[@]}"
+          for obj in "${objects[@]}"; do test -s "out/drivers/$obj.o"; done
