@@ -124,6 +124,10 @@ static int __init hyperv_init(void)
 {
 	int ret;
 
+	/* Early detection may have ruled out Hyper-V. */
+	if (!hyperv_initialized)
+		return 0;
+
 	ret = hv_common_init();
 	if (ret)
 		return ret;
